@@ -5,8 +5,10 @@
 한국: 최신 분기·최신 연도 재무에 최근 거래일(어제 이전) 주가로 screen-dart를 비율 조건만으로 돌린다 (KRX 캐시).
   시가총액은 자기주식을 뺀 값 (--treasury, DART 주식의 총수 현황 전체 종목 호출, 캐시).
 미국: 주가 파일의 최신 월 screen-edgar 결과(--no-profit --no-buyback 파일)를 읽는다. 없으면 먼저 그 명령을 실행하라고 알린다.
+일본: J-Quants로 받을 수 있는 최신 거래일(Free는 12주 전) 주가로 screen-edinet을 돌린다 (회사별 최신 연간·반기 재무상태표).
 결과를 report/template.html에 넣는다.
-거래대금: 주가 기준일까지 최근 3개월 하루 평균 (한국 KRX 일별 거래대금, 미국 Alpaca 월봉 VWAP × 거래량 ÷ 거래일).
+거래대금: 주가 기준일까지 최근 3개월 하루 평균 (한국 KRX 일별 거래대금, 미국 Alpaca 월봉 VWAP × 거래량 ÷ 거래일,
+일본 J-Quants 일봉 거래대금).
 """
 import csv
 import json
@@ -27,13 +29,15 @@ from main import kr_minority, screen_dart, screen_edinet, screen_tag, us_kinds  
 load_dotenv(ROOT / ".env")
 A = ROOT / "data/analysis"
 MONTHS = 3  # 거래대금 평균 기간
-NOTES = {r["티커"]: r["메모"] for r in csv.DictReader(open(ROOT / "manual_notes.csv", encoding="utf-8-sig"))} \
-    if (ROOT / "manual_notes.csv").exists() else {}  # 공시 본문으로 확인한 종목 메모 (확인 필요 칸에 표시)
 
 
 def load(p):
     with open(p, encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
+
+
+NOTES = {r["티커"]: r["메모"] for r in load(ROOT / "manual_notes.csv")} \
+    if (ROOT / "manual_notes.csv").exists() else {}  # 공시 본문으로 확인한 종목 메모 (확인 필요 칸에 표시)
 
 
 def num(v):

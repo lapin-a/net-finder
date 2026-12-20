@@ -1530,6 +1530,7 @@ EDINET_CONTEXTS = {"FY": ("CurrentYearInstant", "CurrentYearDuration"), "HY": ("
 
 
 EDINET_RATIO_EXCLUDES_TREASURY = "2018-03-31"  # 이 결산일부터 대주주 지분율 분모가 '자기주식을 뺀 발행주식' (그 전은 포함)
+EDINET_RATIO_TRANSITION_END = "2019-03-31"  # 이 결산일 전까지는 아직 포함 기준으로 적은 회사가 섞여 있음
 EDINET_MAX_TREASURY = 0.5  # 추정 자기주식이 발행주식의 이 비율을 넘으면(또는 음수면) 추정을 버림
 
 
@@ -1540,28 +1541,38 @@ def _edinet_treasury_estimate(value: dict, base: str, end: str | None, shares) -
       (95%가 2% 안. 결산 뒤 분할을 소급한 1주당 순자산·우선주 차감·종업원 신탁 주식 때문에 어긋나는 회사가 있음)"""
     if not shares:
         return None, ""
-    estimates = []
+
+    def treasury_of(outstanding):  # 범위 밖이면 None, 반올림 오차로 조금 음수인 것은 0
+        t = shares - outstanding
+        return max(round(t), 0) if -0.002 * shares <= t <= EDINET_MAX_TREASURY * shares else None
+
+    by_ratio = by_bps = None
     if end and end >= EDINET_RATIO_EXCLUDES_TREASURY:
         held, ratio = _num(value.get(("jpcrp_cor:NumberOfSharesHeld", base))), _num(value.get(("jpcrp_cor:ShareholdingRatio", base)))
         if held and ratio:
-            estimates.append((held / ratio, "추정(대주주 지분율)"))
+            by_ratio = treasury_of(held / ratio)
     for ctx in (base, f"{base}_NonConsolidatedMember"):
         bps = _num(value.get(("jpcrp_cor:NetAssetsPerShareSummaryOfBusinessResults", ctx)))
         net_assets = _num(value.get(("jppfs_cor:NetAssets", ctx)))
         if bps and bps > 0 and net_assets is not None:
             equity = (net_assets - (_num(value.get(("jppfs_cor:SubscriptionRightsToShares", ctx))) or 0)
                       - (_num(value.get(("jppfs_cor:NonControllingInterests", ctx))) or 0))
-            estimates.append((equity / bps, "추정(1주당 순자산)"))
+            by_bps = treasury_of(equity / bps)
             break
         bps = _num(value.get(("jpcrp_cor:EquityAttributableToOwnersOfParentPerShareIFRSSummaryOfBusinessResults", ctx)))
         equity = _num(value.get(("jpigp_cor:EquityAttributableToOwnersOfParentIFRS", ctx)))
         if bps and bps > 0 and equity is not None:
-            estimates.append((equity / bps, "추정(1주당 순자산)"))
+            by_bps = treasury_of(equity / bps)
             break
-    for outstanding, source in estimates:
-        treasury = shares - outstanding
-        if -0.002 * shares <= treasury <= EDINET_MAX_TREASURY * shares:  # 반올림 오차로 조금 음수인 것은 0
-            return max(round(treasury), 0), source
+    # 전환기(2018-03 ~ 2019-02 결산)에 지분율을 아직 자기주식 포함 기준으로 적은 회사(약 2%)는 지분율로 보면 자기주식이 거의 0
+    # → 1주당 순자산으로 2% 넘게 보이면 그쪽. 2019년 이후는 지분율이 더 정확해서(종업원 신탁 등) 그대로
+    if (by_ratio is not None and end < EDINET_RATIO_TRANSITION_END and by_ratio < 0.002 * shares
+            and by_bps is not None and by_bps > 0.02 * shares):
+        return by_bps, "추정(1주당 순자산)"
+    if by_ratio is not None:
+        return by_ratio, "추정(대주주 지분율)"
+    if by_bps is not None:
+        return by_bps, "추정(1주당 순자산)"
     return None, ""
 
 

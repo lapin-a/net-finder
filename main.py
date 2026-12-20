@@ -15,13 +15,16 @@
     python main.py analyze-edgar-batch A         # 티커가 A로 시작하는 회사 전체
     python main.py analyze-dart-batch 2015 2025  # 상장사 전체 (유동자산·총부채·순이익 + KRX 발행주식수)
     python main.py analyze-dart-batch 2015 2025 --buyback 2025 2024  # + 연간 자사주매입 (회사별 호출)
+    python main.py analyze-dart-batch 2015 2025 --buyback-quarterly 2026 2025  # + 분기 자사주매입 (1분기·반기·3분기 보고서)
     python main.py detect-splits                 # 일괄 결과에서 주식분할·병합 후보 탐지
+    python main.py adjust-splits                 # 과거 발행주식수·주당순유동자산을 지금 주식 기준(분할 반영)으로 바꾼 열 추가
     python main.py fill-edgar-buyback            # EDGAR 일괄 결과의 연간 자사주매입 주식수 빈칸을 10-K XBRL 원문으로 채움
     python main.py fill-edgar-buyback A B        # 해당 글자 파일만
     python main.py fill-edgar-buyback --recheck  # 이미 XBRL·추정으로 채운 칸도 지금 규칙으로 다시 확인
     python main.py fill-edgar-buyback-quarterly  # 분기 자사주매입 주식수 빈칸(·0주)을 10-Q·10-K XBRL 원문으로 채움
     python main.py fix-edgar-buyback             # companyfacts 자사주매입 주식수 중 이상한 값을 XBRL 원문 값으로 교체
     python main.py estimate-edgar-buyback        # 그래도 남은 자사주매입 주식수 빈칸(연간·분기)을 금액 ÷ 기간 평균 주가로 추정
+    python main.py check-edgar-buyback-price     # 평균 매입가가 기간 평균 주가와 3배 넘게 어긋나는 자사주매입 주식수를 비움
     python main.py refresh-edgar PRTH WTBA       # 일부 회사만 companyfacts로 다시 계산해 글자별 파일에 반영
     python main.py fill-edgar-ends               # 글자별 결과에 보고기간 종료일 열 추가 (값은 그대로)
     python main.py fill-edgar-balance            # 글자별 결과의 발행주식수·우선주·비지배지분·주당순유동자산만 다시 계산 (나머지 열은 그대로)
@@ -31,7 +34,7 @@
     python main.py us-prices                     # 미국 월별 주가 (Alpaca, 2016년부터) → edgar/주가_월별.csv
     python main.py analyze-edinet-batch 2025-11-01 2026-10-31   # 일본: 그 기간에 제출된 상장사 유가증권보고서 → edinet/연간.csv
     python main.py analyze-edinet-batch 2025-11-01 2026-10-31 --half   # 반기보고서(2024년 3월까지는 2분기 보고서) → edinet/반기.csv
-    python main.py screen-edinet                 # 일본 넷넷: J-Quants 최신 일봉(Free는 12주 전) + 그때 제출돼 있던 최신 연간 재무
+    python main.py screen-edinet                 # 일본 넷넷: J-Quants 최신 일봉(Free는 12주 전) + 그때 제출돼 있던 최신 재무상태표(연간·반기)
     python main.py screen-edinet --price-date 2026-07-31 --ratio 1
 
     # 넷넷 스크리너 (analyze-dart-batch 결과 + KRX 종가·시가총액)
@@ -39,6 +42,7 @@
     python main.py screen-dart 2024 --ratio 1 --profit 흑자 --profit-years 5 --no-buyback
     python main.py screen-dart 2025 --price-date 20261007   # 연말 대신 해당일(직전 거래일) 주가로 비교
     python main.py screen-dart 2026Q2 --minority  # 비지배지분을 순유동자산에서 빼고 거름 (통과 종목만 DART 호출)
+    python main.py screen-dart --quarterly --treasury  # 시가총액에서 자기주식을 뺌 (전체 종목 DART 호출, 캐시)
     python main.py screen-edgar                  # 미국: 최신 월말 주가 + 회사별로 그때 공시됐을 최신 분기
     python main.py screen-edgar 2024-12 --no-buyback
 """
@@ -170,8 +174,15 @@ def usd_fx():
         if cache.exists() and year < date.today().year:
             rates |= json.loads(cache.read_text(encoding="utf-8"))
             continue
-        resp = requests.get(f"{FX_URL}/{year}-01-01..{year}-12-31", params={"base": "USD"}, timeout=60)
-        resp.raise_for_status()
+        try:
+            resp = requests.get(f"{FX_URL}/{year}-01-01..{year}-12-31", params={"base": "USD"}, timeout=60)
+            resp.raise_for_status()
+        except requests.RequestException as e:  # 올해 환율을 못 받으면 저장해 둔 값으로 (없으면 오류)
+            if not cache.exists():
+                raise
+            print(f"{year}년 환율을 못 받아 저장해 둔 값 사용 ({str(e)[:80]})", flush=True)
+            rates |= json.loads(cache.read_text(encoding="utf-8"))
+            continue
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(resp.json()["rates"]), encoding="utf-8")
         rates |= resp.json()["rates"]
@@ -196,8 +207,11 @@ def analyze_foreign_batch(edgar: EdgarClient, workers: int = 6) -> None:
     대상: SEC 티커 목록에서 미국 합친 표(분기.csv)에 없는 회사 중 유동자산을 20-F·40-F로 공시한 회사.
     금액은 달러 (기간 말 환율, analysis.foreign_records). 분기표에 '제출일'(그 기간이 처음 공시된 날), '통화', '환율' 열.
     """
+    merged = DATA_DIR / "analysis/edgar/분기.csv"
+    if not merged.exists():
+        sys.exit(f"{merged} 가 없습니다 → 먼저 merge-edgar 를 실행하세요")
     fx = usd_fx()
-    us = {r["CIK"] for r in _load_csv(DATA_DIR / "analysis/edgar/분기.csv")}
+    us = {r["CIK"] for r in _load_csv(merged)}
     companies = {}
     for c in edgar.tickers():
         if c["cik"] not in us:
@@ -301,6 +315,31 @@ def _search_10k_buyback(edgar: EdgarClient, cik: str, years: set[int], estimate:
 def _load_csv(path: Path) -> list[dict]:
     with path.open(encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
+
+
+def _opt(args: list[str], name: str, default):
+    """값 있는 옵션 (--ratio 1 → '1'). 없으면 default."""
+    return args[args.index(name) + 1] if name in args else default
+
+
+def _month_end(month: str) -> date:
+    """'YYYY-MM'(뒤에 날짜가 붙어도 됨) → 그 달 말일."""
+    year, mon = int(month[:4]), int(month[5:7])
+    return date(year + mon // 12, mon % 12 + 1, 1) - timedelta(days=1)
+
+
+def _price_factors(prices: list[dict]) -> dict:
+    """(티커, 월) → Alpaca 분할배율 = 원래 종가 ÷ 분할 반영 종가 (그 달 이후 분할의 누적)."""
+    return {(r["티커"], r["월"]): float(r["종가"]) / float(r["종가(분할반영)"])
+            for r in prices if r["종가"] and r["종가(분할반영)"] and float(r["종가(분할반영)"]) > 0}
+
+
+def _corp_codes_by_stock() -> dict:
+    """종목코드 → DART 고유번호 (analyze-dart-batch가 저장한 dart/listed_corps.json)."""
+    path = DATA_DIR / "dart/listed_corps.json"
+    if not path.exists():
+        sys.exit(f"{path} 가 없습니다 → 먼저 analyze-dart-batch 를 실행하세요")
+    return {c["stock_code"]: c["corp_code"] for c in json.loads(path.read_text(encoding="utf-8"))}
 
 
 def _save_edgar_annual(path: Path, rows: list[dict]) -> None:
@@ -950,18 +989,14 @@ def check_edgar_buyback_price(max_gap: float = 3) -> None:
 
 def detect_splits() -> None:
     """일괄 분석 결과(분기표)의 발행주식수 변화로 주식분할·병합 후보를 찾는다. API 호출 없음."""
-    def load(path):
-        with path.open(encoding="utf-8-sig") as f:
-            return list(csv.DictReader(f))
-
     out_fields = ["이전기간", "이후기간", "이전주식수", "이후주식수", "종류", "배율", "실제배율"]
     dart_path = DATA_DIR / "analysis/dart/batch_상장사_분기.csv"
     if dart_path.exists():
-        found = analysis.detect_splits(load(dart_path), ("종목코드", "회사명"))
+        found = analysis.detect_splits(_load_csv(dart_path), ("종목코드", "회사명"))
         save_csv("analysis/splits_dart.csv", found, ["종목코드", "회사명"] + out_fields)
 
     merged = DATA_DIR / "analysis/edgar/분기.csv"
-    edgar_rows = load(merged) if merged.exists() else [r for p in _letter_paths("분기") for r in load(p)]
+    edgar_rows = _load_csv(merged) if merged.exists() else [r for p in _letter_paths("분기") for r in _load_csv(p)]
     if edgar_rows:
         found = analysis.detect_splits(edgar_rows, ("티커", "회사명"))
         # 주식수 출처가 바뀌는 지점(표지 ↔ 가중평균)은 주식 종류 일부만 센 값과 섞여 분할이 아닐 수 있음
@@ -1060,6 +1095,12 @@ def adjust_splits() -> None:
         fields = [k for k in rows[0] if k not in extra] + [k for k in extra if k in rows[0]]
         save_csv(str(path.relative_to(DATA_DIR)).replace("\\", "/"), rows, fields)
 
+    needed = {"analysis/splits_dart.csv": "detect-splits", "analysis/splits_edgar.csv": "detect-splits",
+              "analysis/edgar/주가_월별.csv": "us-prices", "analysis/edgar/분기.csv": "merge-edgar"}
+    missing = [f"{p} (→ {cmd})" for p, cmd in needed.items() if not (DATA_DIR / p).exists()]
+    if missing:
+        sys.exit("먼저 만들어야 할 파일이 없습니다: " + ", ".join(missing))
+
     # ---- 한국
     dart_q, dart_a = DATA_DIR / "analysis/dart/batch_상장사_분기.csv", DATA_DIR / "analysis/dart/batch_상장사_연간.csv"
     cands = _load_csv(DATA_DIR / "analysis/splits_dart.csv")
@@ -1088,7 +1129,8 @@ def adjust_splits() -> None:
                 verified.setdefault(c["종목코드"], []).append((c["이후기간"], ratio))
         c["판정"] = verdict
         checked.append(c)
-    save_csv("analysis/splits_dart_검증.csv", checked, list(cands[0]) + ["종가비×배율", "시가총액비", "판정"])
+    save_csv("analysis/splits_dart_검증.csv", checked,
+             (list(cands[0]) if cands else ["종목코드", "회사명"]) + ["종가비×배율", "시가총액비", "판정"])
 
     def dart_ratio(period_key):
         def f(r):
@@ -1163,7 +1205,7 @@ def adjust_splits() -> None:
           f"{sum(1 for r in q_rows if r['분할반영_배율'] == ''):,}")
 
 
-def screen_dart(args: list[str]) -> None:
+def screen_dart(args: list[str]) -> Path:
     """넷넷 스크리너. 옵션:
     [연도|분기]          기본: 연간 일괄 결과의 최신 연도. 2026Q2처럼 쓰면 분기 결과로 (순이익은 최근 4분기 합)
     --quarterly          분기 결과의 최신 분기로
@@ -1180,14 +1222,13 @@ def screen_dart(args: list[str]) -> None:
                          자기주식 수는 주식의 총수 현황(없으면 취득·처분 현황). 전체 종목 DART 회사별 호출(기간당 약 2,700건, 캐시)
     """
     def opt(name, default):
-        return args[args.index(name) + 1] if name in args else default
+        return _opt(args, name, default)
 
     def load(kind):
         path = DATA_DIR / f"analysis/dart/batch_상장사_{kind}.csv"
         if not path.exists():
             sys.exit(f"{path} 가 없습니다 → 먼저 analyze-dart-batch 를 실행하세요")
-        with path.open(encoding="utf-8-sig") as f:
-            return list(csv.DictReader(f))
+        return _load_csv(path)
 
     def latest(rows, key):
         """자료가 충분한(가장 많은 기간의 절반 이상) 최신 기간. 결산월이 12월이 아닌 몇십 개 회사만 있는 기간은 건너뜀."""
@@ -1248,7 +1289,7 @@ def screen_dart(args: list[str]) -> None:
 def kr_minority(codes: list[str], period) -> dict:
     """종목코드 → 그 기간 연결재무상태표의 비지배지분 (연결이 없으면 0). period: 2026Q2 또는 연도.
     DART 회사별 호출(캐시 data/cache/dart_single). 한도 초과 등으로 못 받은 종목은 None."""
-    corps = {c["stock_code"]: c["corp_code"] for c in json.loads((DATA_DIR / "dart/listed_corps.json").read_text(encoding="utf-8"))}
+    corps = _corp_codes_by_stock()
     year, q = (int(period[:4]), int(period[-1])) if "Q" in str(period) else (int(period), 4)
     dart = DartClient(os.getenv("DART_API_KEY", ""), cache_dir=DATA_DIR / "cache/dart_single")
     out, failed = {}, []
@@ -1271,7 +1312,7 @@ def kr_treasury(market: dict, rows: list[dict], period) -> None:
     금액 = 보통주 자기주식 × 보통주 종가 + 우선주 자기주식 × 우선주 평균가. 바꾼 종목에는 treasury(주식수)·mktcap_listed(원래 값).
     기간 말 뒤 상장주식수가 줄었으면(자기주식 소각 등) 준 만큼 자기주식에서 빼 두 번 빼지 않게 한다.
     자기주식 현황이 없거나(미공시) 못 받은 종목은 그대로 둔다."""
-    corps = {c["stock_code"]: c["corp_code"] for c in json.loads((DATA_DIR / "dart/listed_corps.json").read_text(encoding="utf-8"))}
+    corps = _corp_codes_by_stock()
     year, q = (int(period[:4]), int(period[-1])) if "Q" in str(period) else (int(period), 4)
     key = "기간" if "Q" in str(period) else "연도"
     issued = {r["종목코드"]: int(float(r["발행주식수"])) for r in rows if str(r[key]) == str(period) and r["발행주식수"]}
@@ -1409,9 +1450,8 @@ def _class_market_caps(edgar: EdgarClient, latest: dict, market: dict, close: di
     if missing:
         alpaca = AlpacaClient(os.getenv("ALPACA_KEY_ID", ""), os.getenv("ALPACA_SECRET_KEY", ""),
                               cache_dir=DATA_DIR / "cache/alpaca")
-        year, mon = int(month[:4]), int(month[5:7])
-        last_day = (date(year + mon // 12, mon % 12 + 1, 1) - timedelta(days=1)).isoformat()
-        bars = _alpaca_bars(alpaca, [m.replace("-", ".") for m in missing], f"{month}-01", last_day, "raw", [])
+        bars = _alpaca_bars(alpaca, [m.replace("-", ".") for m in missing], f"{month}-01",
+                            _month_end(month).isoformat(), "raw", [])
         close = {**close, **{s.replace(".", "-"): b[-1]["c"] for s, b in bars.items() if b}}
     notes = {}
     for t, classes in targets.items():
@@ -1562,17 +1602,15 @@ def _apply_ads(edgar: EdgarClient, latest: dict, market: dict, foreign: set, as_
     return out
 
 
-def _split_adjust(latest: dict, market: dict, prices: list[dict], month: str) -> dict:
+def _split_adjust(latest: dict, market: dict, factor: dict, month: str) -> dict:
     """주식수 기준일 이후 ~ 기준월 말 사이의 주식분할·병합을 주식수에 반영한다 (market을 고쳐 씀).
 
     주식수는 분기 표지(기준일 = 표지 날짜, 보통 제출일 직전) 또는 가중평균(제출 전 분할까지 소급 반영 → 기준일 = 제출일) 값이고,
     주가는 기준월 말 원래 종가라서 그 사이 병합이 있으면 시가총액이 병합 배율만큼 틀린다 (CREG 1:10 병합 → 10배).
-    Alpaca 분할배율 f = 원래 종가 ÷ 분할 반영 종가 (그 시점 이후 분할의 누적 배율). 보정 배율 = f(기준일) ÷ f(기준월 말).
-    기준일이 든 달 안에 분할이 있으면(전월과 f가 다름) 일봉으로 그날의 f를 구한다.
+    Alpaca 분할배율 f = 원래 종가 ÷ 분할 반영 종가 (그 시점 이후 분할의 누적 배율, factor: _price_factors).
+    보정 배율 = f(기준일) ÷ f(기준월 말). 기준일이 든 달 안에 분할이 있으면(전월과 f가 다름) 일봉으로 그날의 f를 구한다.
     반환: {티커: 보정 설명}
     """
-    factor = {(r["티커"], r["월"]): float(r["종가"]) / float(r["종가(분할반영)"])
-              for r in prices if r["종가"] and r["종가(분할반영)"] and float(r["종가(분할반영)"]) > 0}
     alpaca = None
     notes = {}
     for t, r in latest.items():
@@ -1587,7 +1625,7 @@ def _split_adjust(latest: dict, market: dict, prices: list[dict], month: str) ->
             alpaca = alpaca or AlpacaClient(os.getenv("ALPACA_KEY_ID", ""), os.getenv("ALPACA_SECRET_KEY", ""),
                                             cache_dir=DATA_DIR / "cache/alpaca")
             symbol = t.replace("-", ".")
-            last_day = (date(y + m // 12, m % 12 + 1, 1) - timedelta(days=1)).isoformat()
+            last_day = _month_end(d).isoformat()
             raw = {b["t"][:10]: b["c"] for b in alpaca.bars([symbol], f"{d[:7]}-01", last_day, "1Day", "raw").get(symbol, [])}
             split = {b["t"][:10]: b["c"] for b in alpaca.bars([symbol], f"{d[:7]}-01", last_day, "1Day", "split").get(symbol, [])}
             days = [k for k in sorted(raw) if k <= d and split.get(k)]
@@ -1620,8 +1658,7 @@ def foreign_share_check(month: str, tag: str = "", workers: int = 6) -> None:
     from datetime import datetime
     edgar = EdgarClient(os.getenv("EDGAR_USER_AGENT", ""))
     rows = [r for r in _load_csv(DATA_DIR / f"analysis/edgar/screen_{month}{tag}.csv") if r.get("해외")]
-    year, mon = int(month[:4]), int(month[5:7])
-    as_of = (date(year + mon // 12, mon % 12 + 1, 1) - timedelta(days=1)).isoformat()
+    as_of = _month_end(month).isoformat()
 
     def needs(r):
         merge = "×" in r["분할보정"] and float(r["분할보정"].split("×")[1]) < 0.5
@@ -1705,7 +1742,7 @@ def us_kinds(rows) -> dict:
 FOREIGN_MAX_AGE = 550  # 해외 기업 재무 종료일이 기준일보다 이만큼(일) 넘게 오래되면 제외 (20-F 연간 + 제출기한 4개월 + 여유)
 
 
-def screen_edgar(args: list[str]) -> None:
+def screen_edgar(args: list[str]) -> Path:
     """미국 넷넷 스크리너. EDGAR 합친 결과 + Alpaca 월말 원래 종가. 옵션:
     [YYYY-MM]            주가 기준 월 (기본: 주가 파일의 최신 월)
     --ratio, --profit, --profit-years, --no-profit, --no-buyback   screen-dart와 같음
@@ -1717,14 +1754,13 @@ def screen_edgar(args: list[str]) -> None:
     워런트·유닛·권리 티커(NON_COMMON_TICKER)는 뺀다.
     """
     def opt(name, default):
-        return args[args.index(name) + 1] if name in args else default
+        return _opt(args, name, default)
 
     edgar_dir = DATA_DIR / "analysis/edgar"
     prices = _load_csv(edgar_dir / "주가_월별.csv")
     positional = _positional(args)
     month = positional[0] if positional else max(r["월"] for r in prices)
-    year, mon = int(month[:4]), int(month[5:7])
-    as_of = date(year + mon // 12, mon % 12 + 1, 1) - timedelta(days=1)  # 그 달 말일
+    as_of = _month_end(month)
     lag, annual_lag = int(opt("--lag", 45)), int(opt("--annual-lag", 90))
     close = {r["티커"]: float(r["종가"]) for r in prices if r["월"] == month}
 
@@ -1786,10 +1822,9 @@ def screen_edgar(args: list[str]) -> None:
     class_notes = _class_market_caps(edgar, latest, market, close, others, month)
     manual_notes = _manual_shares(latest, market, close, as_of)
     class_notes |= manual_notes
-    split_factor = {(r["티커"], r["월"]): float(r["종가"]) / float(r["종가(분할반영)"])
-                    for r in prices if r["종가"] and r["종가(분할반영)"] and float(r["종가(분할반영)"]) > 0}
-    ads = _apply_ads(edgar, latest, market, foreign, as_of, manual_notes, split_factor)
-    split_notes = _split_adjust(latest, market, prices, month)
+    factor = _price_factors(prices)
+    ads = _apply_ads(edgar, latest, market, foreign, as_of, manual_notes, factor)
+    split_notes = _split_adjust(latest, market, factor, month)
     max_ratio = float(opt("--ratio", 2 / 3))
     profit_years = int(opt("--profit-years", 3))
     print(f"주가 {month} 말 / 분기 종료일 {start} ~ {as_of - timedelta(days=lag)} / "
@@ -1806,8 +1841,6 @@ def screen_edgar(args: list[str]) -> None:
         stages["자사주매입증가(ETF·펀드 환매 제외)"] = len(passed)
     for name, count in stages.items():
         print(f"  {name}: {count}")
-    factor = {(r["티커"], r["월"]): float(r["종가"]) / float(r["종가(분할반영)"])
-              for r in prices if r["종가"] and r["종가(분할반영)"] and float(r["종가(분할반영)"]) > 0}
     manual_conv = _manual_convertible(as_of)
     out = []
     for p in passed:
@@ -1839,7 +1872,9 @@ def screen_edgar(args: list[str]) -> None:
                     "해외": f"{r['통화']} {r['회계기준']} 제출 {r['제출일']}" if t in foreign else "",
                     "ADS비율": ads[t]["ratio"] if t in ads else "", "ADS_문구": ads.get(t, {}).get("note", ""),
                     "단위_의심": unit_doubt.get(t, "")})
-    save_csv(f"analysis/edgar/screen_{month}{screen_tag(args)}.csv", out, list(out[0]) if out else ["티커"])
+    name = f"analysis/edgar/screen_{month}{screen_tag(args)}.csv"
+    save_csv(name, out, list(out[0]) if out else ["티커"])
+    return DATA_DIR / name
 
 
 QUARTER_ENDS ={1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
@@ -2071,7 +2106,7 @@ def screen_edinet(args: list[str]) -> Path:
     자기주식은 결산일 값이라 그 뒤 바뀐 상장주식수에 맞춤: 1.5배 넘게 바뀌면 분할·병합 배율만큼 곱하고,
     그 안에서 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. MktCap이 없는 종목은 결산일 발행주식수로."""
     def opt(name, default):
-        return args[args.index(name) + 1] if name in args else default
+        return _opt(args, name, default)
 
     jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=DATA_DIR / "cache/jquants")
     want = date.fromisoformat(opt("--price-date", (date.today() - timedelta(days=1)).isoformat()))
@@ -2130,6 +2165,12 @@ def screen_edinet(args: list[str]) -> Path:
     return DATA_DIR / name
 
 
+REQUIRED_ARGS = {  # 명령 → 꼭 있어야 하는 위치 인자 수 (모자라면 사용법을 보여 주고 끝냄)
+    "analyze-dart": 3, "analyze-edgar": 1, "analyze-edgar-batch": 1, "analyze-dart-batch": 2, "analyze-edinet-batch": 2,
+    "dart-filings": 3, "dart-fs": 2, "edgar-filings": 1, "edgar-facts": 1, "refresh-edgar": 1, "foreign-share-check": 1,
+}
+
+
 def main(argv: list[str]) -> None:
     load_dotenv()
     if not argv:
@@ -2137,6 +2178,10 @@ def main(argv: list[str]) -> None:
         return
 
     cmd, args = argv[0], argv[1:]
+    need = REQUIRED_ARGS.get(cmd, 0)
+    if len([a for a in args if not a.startswith("--")]) < need:
+        usage = [line.strip() for line in __doc__.splitlines() if f"main.py {cmd} " in line or line.strip().endswith(cmd)]
+        sys.exit(f"'{cmd}' 인자가 {need}개 필요합니다. 예:\n  " + "\n  ".join(usage or [f"python main.py {cmd} ..."]))
 
     if cmd == "analyze-dart":
         dart = DartClient(os.getenv("DART_API_KEY", ""))

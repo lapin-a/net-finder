@@ -1,0 +1,2 @@
+# 저장소에는 LF, 작업 폴더는 Windows에서 CRLF (core.autocrlf=true와 같은 동작을 저장소에 고정)
+* text=auto

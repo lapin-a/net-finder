@@ -150,8 +150,9 @@ for r in load(A / "dart/batch_상장사_분기.csv"):
     quarters.setdefault((r["종목코드"], r["기간"][:4]), []).append(num(r["순이익(분기)"]))
 pairs = [(sum(qs), annual[k]) for k, qs in quarters.items()
          if len(qs) == 4 and None not in qs and annual.get(k) and k[1] >= "2016" and k[1] <= "2025"]
-off = sum(abs(s - a) > 0.01 * abs(a) for s, a in pairs) / len(pairs)
-check(f"한국 네 분기 순이익 합 ≈ 연간 (1% 넘게 어긋남 {off:.1%}, 기준 10% 미만)", off < 0.10)
+off = sum(abs(s - a) > 0.01 * abs(a) for s, a in pairs) / len(pairs) if pairs else 1
+check(f"한국 네 분기 순이익 합 ≈ 연간 (1% 넘게 어긋남 {off:.1%}, 기준 10% 미만)", off < 0.10,
+      "" if pairs else "비교할 회사·연도 없음")
 
 # 일본: 자기주식 표가 기준일 컨텍스트인 회사(ディップ), 표가 숫자로 없는 2016~2018년 결산은 대주주 지분율·1주당 순자산으로 추정
 jp_path = A / "edinet/연간.csv"
@@ -173,7 +174,7 @@ if page.exists():
         if tab["cur"] == "KRW":  # asof: '재무 2026Q2 · 주가 2026-10-08' → screen_2026Q2_20261008_…
             m = re.match(r"재무 (\w+?)년? · 주가 (\d{4})-(\d\d)-(\d\d)", tab["asof"])
             src = A / f"dart/screen_{m[1]}_{m[2]}{m[3]}{m[4]}{KR_PAGE}.csv"
-        elif tab["cur"] == "JPY":  # asof: '재무 회사별 최신 연간 · 주가 2026-08-10' → edinet/screen_2026-08-10.csv
+        elif tab["cur"] == "JPY":  # asof: '재무 회사별 최신 연간·반기 · 주가 2026-08-10' → edinet/screen_2026-08-10.csv
             src = A / f"edinet/screen_{re.search(r'\d{4}-\d\d-\d\d', tab['asof'])[0]}.csv"
         else:
             src = A / f"edgar/screen_{re.search(r'\d{4}-\d\d', tab['asof'])[0]}{RATIO_ONLY}.csv"
