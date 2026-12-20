@@ -398,9 +398,14 @@ def fill_edgar_ends(edgar: EdgarClient, workers: int = 6) -> None:
     """
     ciks = {c["ticker"]: c["cik"] for c in edgar.tickers()}
 
-    def ends(cik):
+    def ends(ticker):
+        try:
+            facts = edgar.company_facts(ciks[ticker])
+        except requests.RequestException as e:  # companyfacts가 없어진 회사 등: 그 회사 행은 원래 값 유지
+            print(f"{ticker}: companyfacts 못 받음 ({str(e)[:80]}), 그대로 둠", flush=True)
+            return None
         by_period = {}
-        for accn, (end, fy, q) in sorted(analysis.edgar_periods(edgar.company_facts(cik)).items(), key=lambda x: x[1][0]):
+        for accn, (end, fy, q) in sorted(analysis.edgar_periods(facts).items(), key=lambda x: x[1][0]):
             by_period[(fy, q)] = end
         return by_period
 
@@ -409,12 +414,13 @@ def fill_edgar_ends(edgar: EdgarClient, workers: int = 6) -> None:
         annual = _load_csv(DATA_DIR / f"analysis/edgar/batch_{letter}_연간.csv")
         tickers = sorted({r["티커"] for r in quarterly + annual if r["티커"] in ciks})
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            found = dict(zip(tickers, pool.map(lambda t: ends(ciks[t]), tickers)))
+            found = dict(zip(tickers, pool.map(ends, tickers)))
         missing = 0
         for rows, key in ((quarterly, "기간"), (annual, "연도")):
             for i, r in enumerate(rows):
                 fy, q = (int(r[key][:4]), int(r[key][-1])) if key == "기간" else (int(r[key]), 4)
-                end = found.get(r["티커"], {}).get((fy, q), "")
+                by_period = found.get(r["티커"], {})
+                end = r.get("종료일", "") if by_period is None else by_period.get((fy, q), "")
                 missing += not end
                 head = list(r)[:list(r).index(key) + 1]
                 rows[i] = {**{k: r[k] for k in head}, "종료일": end, **{k: v for k, v in r.items() if k not in head}}
@@ -439,8 +445,12 @@ def fill_edgar_balance(edgar: EdgarClient, workers: int = 6) -> None:
     ciks = {c["ticker"]: c["cik"] for c in edgar.tickers()}
     redone = ["총부채_출처", "우선주", "우선주_출처", "비지배지분", "발행주식수", "발행주식수_출처", "발행주식수_기준일", "주당순유동자산"]
 
-    def tables(cik):
-        quarters, annual = analysis.edgar_records(edgar.company_facts(cik))
+    def tables(ticker):
+        try:
+            quarters, annual = analysis.edgar_records(edgar.company_facts(ciks[ticker]))
+        except requests.RequestException as e:  # companyfacts가 없어진 회사 등: 그 회사 행은 원래 값 유지
+            print(f"{ticker}: companyfacts 못 받음 ({str(e)[:80]}), 그대로 둠", flush=True)
+            return None
         return ({r["기간"]: r for r in analysis.quarterly_table(quarters)},
                 {str(r["연도"]): r for r in analysis.annual_table(annual)})
 
@@ -450,11 +460,11 @@ def fill_edgar_balance(edgar: EdgarClient, workers: int = 6) -> None:
         annual = _load_csv(DATA_DIR / f"analysis/edgar/batch_{letter}_연간.csv")
         tickers = sorted({r["티커"] for r in quarterly + annual if r["티커"] in ciks})
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            found = dict(zip(tickers, pool.map(lambda t: tables(ciks[t]), tickers)))
+            found = dict(zip(tickers, pool.map(tables, tickers)))
         stats = Counter()
         for rows, which, key in ((quarterly, 0, "기간"), (annual, 1, "연도")):
             for i, r in enumerate(rows):
-                new = found.get(r["티커"], ({}, {}))[which].get(r[key])
+                new = (found.get(r["티커"]) or ({}, {}))[which].get(r[key])
                 if new is None:  # 지금 companyfacts에 없는 기간: 원래 값 유지
                     stats["못 찾은 행"] += 1
                     new = r
@@ -633,9 +643,15 @@ def fix_edgar_buyback(edgar: EdgarClient, workers: int = 6) -> None:
         for i in suspects:
             years.setdefault(rows[i]["티커"], set()).add(int(rows[i]["연도"]))
         jobs = [(t, ciks[t], y) for t, y in years.items() if t in ciks]
+
+        def search(job):
+            try:
+                return _search_10k_buyback(edgar, job[1], job[2], estimate=False)[0]
+            except Exception as e:  # companyfacts가 없어진 회사 등: XBRL 값 없이 판단
+                print(f"{job[0]}: {str(e)[:100]}", flush=True)
+                return {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = pool.map(lambda j: _search_10k_buyback(edgar, j[1], j[2], estimate=False)[0], jobs)
-            found = dict(zip((t for t, _, _ in jobs), results))
+            found = dict(zip((t for t, _, _ in jobs), pool.map(search, jobs)))
 
         for i, reason in suspects.items():
             r = rows[i]
@@ -723,13 +739,18 @@ def fill_edgar_buyback(edgar: EdgarClient, letters: list[str], workers: int = 6,
                 gaps.setdefault(r["티커"], set()).add(int(r["연도"]))
                 rechecks[(r["티커"], int(r["연도"]))] = r
 
-        filled = searched = rejected = estimated = changed = cleared = 0
+        filled = searched = rejected = estimated = changed = cleared = failed = 0
         jobs = [(ticker, ciks[ticker], years) for ticker, years in gaps.items()
                 if ticker in ciks and (only is None or ticker in only)]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_search_10k_buyback, edgar, cik, years) for _, cik, years in jobs]
             for i, ((ticker, _, _), future) in enumerate(zip(jobs, futures), 1):
-                found, n = future.result()
+                try:
+                    found, n = future.result()
+                except Exception as e:  # companyfacts가 없어진 회사 등: 그 회사만 건너뜀 (재검토 칸도 그대로)
+                    failed += 1
+                    print(f"{ticker}: {str(e)[:100]}", flush=True)
+                    continue
                 searched += n
                 for (t, year), r in rechecks.items():
                     if t != ticker:
@@ -778,7 +799,8 @@ def fill_edgar_buyback(edgar: EdgarClient, letters: list[str], workers: int = 6,
         if recheck:
             print(f"{path.stem}: 재검토 {len(rechecks)}칸 중 바뀜 {changed}칸, 못 구해 비움 {cleared}칸", flush=True)
         print(f"{path.stem}: 빈칸 {sum(len(y) for y in gaps.values()) - len(rechecks)}칸 중 {filled}칸 채움(추정 {estimated}칸), "
-              f"평균 매입가 이상으로 제외 {rejected}칸, 인접 연도와 안 맞는 추정치 비움 {dropped}칸 (10-K {searched}건 확인)", flush=True)
+              f"평균 매입가 이상으로 제외 {rejected}칸, 인접 연도와 안 맞는 추정치 비움 {dropped}칸, 실패 {failed}개 회사 "
+              f"(10-K {searched}건 확인)", flush=True)
 
 
 PRICE_ESTIMATE = "주가 추정"
@@ -1173,7 +1195,7 @@ def screen_dart(args: list[str]) -> None:
         return max(p for p, n in counts.items() if n >= max(counts.values()) / 2)
 
     annual = load("연간")
-    positional = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or not args[i - 1].startswith("--"))]
+    positional = _positional(args)
     quarterly = "--quarterly" in args or (positional and "Q" in positional[0].upper())
     if quarterly:
         rows = load("분기")
@@ -1288,6 +1310,12 @@ def kr_treasury(market: dict, rows: list[dict], period) -> None:
 
 # 값 없이 쓰는 옵션. 나머지 --옵션은 다음 인자가 값
 FLAG_OPTIONS = {"--no-profit", "--no-buyback", "--no-foreign", "--quarterly", "--minority", "--treasury"}
+
+
+def _positional(args: list[str]) -> list[str]:
+    """--옵션도 아니고 값 있는 옵션의 값도 아닌 인자 (예: ['--quarterly', '2026Q1', '--ratio', '1'] → ['2026Q1'])."""
+    return [a for i, a in enumerate(args)
+            if not a.startswith("--") and (i == 0 or not args[i - 1].startswith("--") or args[i - 1] in FLAG_OPTIONS)]
 
 
 def screen_tag(args: list[str]) -> str:
@@ -1693,7 +1721,7 @@ def screen_edgar(args: list[str]) -> None:
 
     edgar_dir = DATA_DIR / "analysis/edgar"
     prices = _load_csv(edgar_dir / "주가_월별.csv")
-    positional = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or not args[i - 1].startswith("--"))]
+    positional = _positional(args)
     month = positional[0] if positional else max(r["월"] for r in prices)
     year, mon = int(month[:4]), int(month[5:7])
     as_of = date(year + mon // 12, mon % 12 + 1, 1) - timedelta(days=1)  # 그 달 말일
@@ -2012,7 +2040,9 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
                 continue
             if not half:
                 rec["end"] = d["periodEnd"]
-            rows[(d["secCode"][:4], rec["end"])] = row(d, rec, rec["period"] if half else "당기")
+            # 반기 출처는 서류 종류로 (2024년 첫 반기보고서는 DEI 기간 종류를 'Q2'로 적은 곳이 많음)
+            source = ("반기보고서" if d["docTypeCode"] == "160" else "2분기 보고서") if half else "당기"
+            rows[(d["secCode"][:4], rec["end"])] = row(d, rec, source)
             if rec.get("prior"):
                 prior_rows[(d["secCode"][:4], rec["prior"]["end"])] = row(d, rec["prior"], EDINET_PRIOR)
     added = 0
@@ -2030,6 +2060,7 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
 
 
 SPLIT_GAP = 1.5  # 결산일 발행주식수와 주가 기준일 상장주식수가 이 배수 넘게 다르면 분할·병합으로 봄
+JP_MAX_AGE = 550  # 결산일이 주가 기준일보다 이만큼(일) 넘게 앞서면 뺌 (상장 폐지 회사·다시 쓰인 종목코드)
 
 
 def screen_edinet(args: list[str]) -> Path:
@@ -2049,8 +2080,10 @@ def screen_edinet(args: list[str]) -> Path:
 
     def newest(kind):
         out, path = {}, DATA_DIR / f"analysis/edinet/{kind}.csv"
+        oldest = (day - timedelta(days=JP_MAX_AGE)).isoformat()
         for r in _load_csv(path) if path.exists() else []:
-            if r["제출일"] <= day.isoformat() and (r["종목코드"] not in out or r["결산일"] > out[r["종목코드"]]["결산일"]):
+            if (oldest <= r["결산일"] and r["제출일"] <= day.isoformat()
+                    and (r["종목코드"] not in out or r["결산일"] > out[r["종목코드"]]["결산일"])):
                 out[r["종목코드"]] = r
         return out
 

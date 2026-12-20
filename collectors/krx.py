@@ -33,12 +33,15 @@ class KrxClient:
         for attempt in range(5):
             try:
                 resp = self.session.get(f"{BASE_URL}/{MARKETS[market]}", params={"basDd": bas_dd}, timeout=60)
-                resp.raise_for_status()
-                break
+                if resp.status_code < 500:
+                    resp.raise_for_status()
+                    break
             except (requests.ConnectionError, requests.Timeout):
                 if attempt == 4:
                     raise
-                time.sleep(2 ** (attempt + 1))
+            if attempt == 4:  # 서버 오류(5xx)가 끝까지 계속됨
+                resp.raise_for_status()
+            time.sleep(2 ** (attempt + 1))
         time.sleep(self.delay)
         rows = resp.json().get("OutBlock_1", [])
 

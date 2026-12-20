@@ -27,8 +27,8 @@ class AlpacaClient:
         for attempt in range(5):
             try:
                 resp = self.session.get(DATA_URL, params=params, timeout=60)
-                if resp.status_code == 429:  # 한도 초과 → 쉬고 재시도
-                    raise requests.ConnectionError("HTTP 429")
+                if resp.status_code == 429 or resp.status_code >= 500:  # 한도 초과·서버 오류 → 쉬고 재시도
+                    raise requests.ConnectionError(f"HTTP {resp.status_code}")
                 if resp.status_code >= 400:
                     raise RuntimeError(f"Alpaca HTTP {resp.status_code}: {resp.text[:300]}")
                 break

@@ -1553,7 +1553,8 @@ def edinet_record(facts: list[dict]) -> dict:
     dei = {e.split(":")[1]: v for (e, c), v in value.items() if e.startswith("jpdei_cor:")}
     consolidated = dei.get("WhetherConsolidatedFinancialStatementsArePreparedDEI") == "true"
 
-    period = dei.get("TypeOfCurrentPeriodDEI") or "FY"
+    raw = dei.get("TypeOfCurrentPeriodDEI") or "FY"  # 보통 FY·HY·Q1~Q4, 드물게 'FY40' 같은 값도 있어 앞 글자로 봄
+    period = "HY" if raw.startswith("HY") else raw if raw.startswith("Q") else "FY"
     instant, duration = EDINET_CONTEXTS["Q" if period.startswith("Q") else period]
 
     def pick(tags, base):

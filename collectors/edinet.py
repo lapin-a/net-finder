@@ -48,8 +48,12 @@ class EdinetClient:
         cache = self.cache_dir / f"list/{day.isoformat()}.json" if self.cache_dir else None
         if cache and cache.exists():
             return json.loads(cache.read_text(encoding="utf-8"))
-        data = self._get("documents.json", date=day.isoformat(), type=2).json()
-        status = str(data.get("metadata", {}).get("status") or data.get("StatusCode"))
+        for attempt in range(5):
+            data = self._get("documents.json", date=day.isoformat(), type=2).json()
+            status = str(data.get("metadata", {}).get("status") or data.get("StatusCode"))
+            if status != "429" or attempt == 4:  # 요청 과다는 쉬었다가 다시
+                break
+            time.sleep(30 * (attempt + 1))
         if status != "200":
             raise RuntimeError(f"EDINET 오류 {status}: {data.get('metadata', {}).get('message') or data.get('message')}")
         results = data.get("results") or []

@@ -30,12 +30,15 @@ class DartClient:
         for attempt in range(retries + 1):
             try:
                 resp = self.session.get(f"{BASE_URL}/{path}", params=params, timeout=60)
-                resp.raise_for_status()
-                break
+                if resp.status_code < 500:
+                    resp.raise_for_status()
+                    break
             except (requests.ConnectionError, requests.Timeout):
                 if attempt == retries:
                     raise
-                time.sleep(2 ** (attempt + 1))  # 2, 4, 8, 16초 대기 후 재시도
+            if attempt == retries:  # 서버 오류(5xx)가 끝까지 계속됨
+                resp.raise_for_status()
+            time.sleep(2 ** (attempt + 1))  # 2, 4, 8, 16초 대기 후 재시도
         time.sleep(self.delay)
         return resp
 
