@@ -16,12 +16,12 @@ import os
 import re
 import statistics
 import sys
+import traceback
 from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import requests  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 
 from collectors import JQuantsClient, KrxClient  # noqa: E402
@@ -269,15 +269,16 @@ data = {
            "asof": f"주가 {us_month} 말 · 회사별 최신 분기 재무 (해외 기업은 최신 20-F·40-F·6-K)",
            "niLabel": "순이익(최근 4분기)", "rows": us(load(us_path), us_volume(us_month))},
 }
-try:  # 일본은 J-Quants 키가 없거나 API 오류면 건너뛰고 한국·미국 탭만 만든다
+try:  # 일본은 어떤 오류든(J-Quants 키 없음·API 오류·CSV 열 누락 등) 건너뛰고 한국·미국 탭만 만든다
     jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=ROOT / "data/cache/jquants")
     jp_path = screen_edinet(["--price-date", date.today().isoformat()])  # 무료 플랜은 받을 수 있는 최신 거래일로 당겨짐
     jp_day = date.fromisoformat(jp_path.stem.split("_")[1])
     jp_sectors = {m["Code"][:4]: m.get("S33Nm", "") for m in jq.master() if m["Code"].endswith("0")}
     data["jp"] = {"label": "일본", "cur": "JPY", "asof": f"재무 회사별 최신 연간·반기 · 주가 {jp_day.isoformat()}",
                   "niLabel": "순이익(최근 연간)", "rows": jp(load(jp_path), jp_volume(jq, jp_day), jp_sectors, jp_day)}
-except (ValueError, RuntimeError, requests.RequestException) as e:
-    print(f"일본 탭 건너뜀: {str(e)[:150]}", flush=True)
+except Exception as e:  # noqa: BLE001 — 원인은 아래 traceback으로 남김
+    traceback.print_exc()
+    print(f"일본 탭 건너뜀: {type(e).__name__}: {str(e)[:150]}", flush=True)
 tpl = (ROOT / "report/template.html").read_text(encoding="utf-8")
 out = A / "netnet_candidates.html"
 out.write_text(tpl.replace("/*DATA*/null", json.dumps(data, ensure_ascii=False)), encoding="utf-8")

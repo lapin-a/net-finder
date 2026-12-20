@@ -176,6 +176,9 @@ if jp_path.exists():
           close(jp("2769", "2026-05-31", "우선주"), 1.74e9, rel=0.02)
           and close(jp("9501", "2026-03-31", "우선주"), 998.6e9, rel=0.01) and jp("7203", "2026-03-31", "우선주") == 0)
     jp_half = load(A / "edinet/반기.csv")
+    unknown = [r for r in jp_rows + jp_half if r["우선주"] == ""]
+    check(f"일본 우선주 몫을 모르는 행({len(unknown)}개)은 순유동자산·주당순유동자산도 빈칸",
+          all(r["순유동자산"] == "" and r["주당순유동자산"] == "" for r in unknown))
     # 분기보고서는 2024-04 이후 시작하는 기간부터 폐지 → 반기말 2024-06-20까지는 2분기 보고서, 2024-06-30부터 반기보고서
     by_source = {s: [r["결산일"] for r in jp_half if r["출처"] == s] for s in {r["출처"] for r in jp_half}}
     check("일본 반기 출처는 서류 종류 (반기보고서·2분기 보고서만, DEI 'Q2' 값 아님), 2분기 보고서가 반기말이 앞섬",
@@ -191,6 +194,19 @@ def dei_period(kind):  # DEI 기간 종류만 다른 최소 서류
 
 check("EDINET DEI 기간 종류: 'FY40' → FY, 'HY' → HY, 'Q2' → Q2",
       (dei_period("FY40"), dei_period("HY"), dei_period("Q2")) == ("FY", "HY", "Q2"))
+
+
+def preferred(issued, treasury_source="자기 명의 행"):  # 순자산 1,000 · 1주당 순자산 8 · 자기주식 0
+    value = {("jpcrp_cor:NetAssetsPerShareSummaryOfBusinessResults", "C"): "8", ("jppfs_cor:NetAssets", "C"): "1000"}
+    value |= {(analysis.EDINET_ISSUED, f"FilingDateInstant_{m}"): str(n) for m, n in issued.items()}
+    return analysis._edinet_preferred(value, ["C"], 0, treasury_source)
+
+
+check("우선주 몫: 보통 100주 → 1000 − 8×100 = 200, 우선주 없음 0, 보통주 행 없음·자기주식 1주당 순자산 추정이면 모름(None)",
+      (preferred({"OrdinaryShareMember": 100, "ClassAPreferredSharesMember": 5}), preferred({"OrdinaryShareMember": 100}),
+       preferred({"ClassAPreferredSharesMember": 5}),
+       preferred({"OrdinaryShareMember": 100, "ClassAPreferredSharesMember": 5}, "추정(1주당 순자산)"))
+      == (200, 0, None, None))
 
 # ---------------------------------------------------------------- 목록 페이지
 

@@ -2028,7 +2028,8 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
     half면 반기보고서(2024년 3월까지는 2분기 보고서)를 edinet/반기.csv에 (결산일 = 반기말, 순이익 = 반기 6개월, 전기말 없음).
     같은 회사·같은 결산일은 나중에 제출한 보고서. 이미 있는 파일의 다른 결산일 행은 그대로 둔다.
     보고서마다 전기말 값도 읽어, 그 결산일의 보고서 행이 없을 때만 채운다 (출처 '전기말(다음 연도 보고서)', 자기주식은 1주당 순자산으로 추정, 못 하면 빈칸).
-    순유동자산 = 유동자산 − 총부채 − 비지배지분 − 우선주(1주당 순자산에서 역산, 반기보고서는 못 구해 빈칸).
+    순유동자산 = 유동자산 − 총부채 − 비지배지분 − 우선주(1주당 순자산에서 역산). 우선주 몫을 못 구하면(반기보고서·전기말 등)
+    우선주·순유동자산·주당순유동자산 모두 빈칸.
     주당순유동자산은 (발행주식수 − 자기주식)으로 나눔.
     종목코드는 증권코드 5자리 중 앞 4자리 (마지막 자리는 검사 숫자 0)."""
     docs, day = {}, start
@@ -2056,7 +2057,8 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
 
     def row(d, rec, source):
         ca, tl, nci = rec["current_assets"], rec["total_liabilities"], rec["minority"] or 0
-        ncav = ca - tl - max(nci, 0) - (rec["preferred"] or 0) if ca is not None and tl is not None else None
+        known = ca is not None and tl is not None and rec["preferred"] is not None  # 우선주 몫을 모르면 빈칸
+        ncav = ca - tl - max(nci, 0) - rec["preferred"] if known else None
         out_shares = rec["shares"] - (rec["treasury"] or 0) if rec["shares"] else None
         return {
             "종목코드": d["secCode"][:4], "회사명": d["filerName"], "EDINET코드": d["edinetCode"],
@@ -2108,7 +2110,7 @@ def screen_edinet(args: list[str]) -> Path:
     시가총액 = 종가 × (상장주식수 − 자기주식). 상장주식수는 J-Quants MktCap ÷ 종가 (주가 기준일, 자기주식 포함).
     자기주식은 결산일 값이라 그 뒤 바뀐 상장주식수에 맞춤: 1.5배 넘게 바뀌면 분할·병합 배율만큼 곱하고,
     그 안에서 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. MktCap이 없는 종목은 결산일 발행주식수로.
-    순유동자산은 우선주 몫을 뺀 값 (반기 재무는 우선주를 못 구해 최근 연간 값을 뺌)."""
+    순유동자산은 우선주 몫을 뺀 값. 반기 재무에서 우선주를 못 구했으면 최근 연간 값을 빼고, 연간도 모르면 그 종목은 뺌 (순유동자산 빈칸)."""
     def opt(name, default):
         return _opt(args, name, default)
 
@@ -2132,8 +2134,11 @@ def screen_edinet(args: list[str]) -> Path:
         h = half.get(code)
         if h and h["결산일"] > r["결산일"]:
             latest[code] = {**h, "순이익": r["순이익"], "보고서": "반기"}
-            if not h.get("우선주") and r.get("우선주") and h["순유동자산"]:  # 반기보고서엔 1주당 순자산이 없어 최근 연간 우선주 값
-                latest[code] |= {"우선주": r["우선주"], "순유동자산": float(h["순유동자산"]) - float(r["우선주"])}
+            # 반기보고서엔 1주당 순자산이 없어 우선주가 빈칸 → 최근 연간 우선주 값으로 순유동자산 계산 (연간도 빈칸이면 빈칸 그대로)
+            if h["우선주"] == "" and r["우선주"] != "" and h["유동자산"] and h["총부채"]:
+                ncav = (float(h["유동자산"]) - float(h["총부채"]) - max(float(h["비지배지분"] or 0), 0)
+                        - float(r["우선주"]))
+                latest[code] |= {"우선주": r["우선주"], "순유동자산": ncav}
         else:
             latest[code] = {**r, "보고서": "연간"}
     stages = {"전체": len(latest), "순유동자산>0·주가있음": 0, f"비율≤{max_ratio:g}": 0}

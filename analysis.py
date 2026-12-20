@@ -1550,18 +1550,24 @@ def _edinet_equity_per_share(value: dict, ctx: str) -> tuple:
     return (equity, bps) if bps and equity is not None else (None, None)
 
 
-def _edinet_preferred(value: dict, contexts: list[str], shares, treasury):
+def _edinet_preferred(value: dict, contexts: list[str], treasury, treasury_source: str):
     """보통주보다 앞서는 주식(우선주 등)의 몫 = (순자산 − 신주예약권 − 비지배지분) − 1주당 순자산 × 보통주 유통주식수.
     일본 1주당 순자산은 우선주 납입금·우선배당을 빼고 보통주로 나눈 값이라 그 차이가 우선주 몫 (XBRL에 청산가치 항목이 없음).
-    발행주식 표에 보통주 아닌 종류가 없으면 0, 있는데 1주당 순자산이 없으면(반기보고서 등) None.
+    발행주식 표에 보통주 아닌 종류가 없으면 0, 있는데 못 구하면 None:
+    - 1주당 순자산이 없음 (반기보고서 등)
+    - 표에 보통주 행이 없음 (보통주 수를 몰라 전체 발행주식수를 쓰면 우선주 주식수까지 보통주로 셈. 2026-12 캐시 서류엔 없음)
+    - 자기주식을 1주당 순자산으로 추정함 (같은 식을 거꾸로 푼 값이라 우선주 몫이 0으로 나옴)
     확인: ヴィレッジヴァンガード A종 1,500주 → 17.4억 엔, 日本乾溜 우선주 200만 주 → 10.2억 엔, ジーフット A·B종 115주 → 115억 엔"""
     if not any(_num(v) for (e, c), v in value.items()
                if e == EDINET_ISSUED and c.startswith("FilingDateInstant_") and not c.endswith("OrdinaryShareMember")):
         return 0
+    common = _num(value.get((EDINET_ISSUED, "FilingDateInstant_OrdinaryShareMember")))
+    if not common or treasury_source == "추정(1주당 순자산)":
+        return None
     for ctx in contexts:
         equity, bps = _edinet_equity_per_share(value, ctx)
-        if bps is not None and shares:
-            return max(round(equity - bps * (shares - (treasury or 0))), 0)  # 보통주 상당 종류면 음수 쪽 → 0
+        if bps is not None:
+            return max(round(equity - bps * (common - (treasury or 0))), 0)  # 보통주 상당 종류면 음수 쪽 → 0
     return None
 
 
@@ -1617,7 +1623,8 @@ def edinet_record(facts: list[dict]) -> dict:
     자기주식: '자기주식 등' 표에서 회사 자신 명의 행 (자회사·관계회사가 가진 상호보유주식은 빼고 자기 명의 + 타인 명의).
     회사 행을 못 찾으면(상호 변경 등) 표의 합계, 표가 없으면 의결권 표의 자기보유 주식, 그것도 없으면
     대주주 지분율·1주당 순자산으로 추정 (_edinet_treasury_estimate, 2018년 이전 서류), 그래도 못 하면 0.
-    우선주(preferred): 보통주보다 앞서는 주식의 몫을 1주당 순자산에서 역산 (_edinet_preferred). 없으면 0, 못 구하면 None.
+    우선주(preferred): 보통주보다 앞서는 주식의 몫을 1주당 순자산에서 역산 (_edinet_preferred). 없으면 0, 못 구하면 None
+    (그러면 순유동자산도 빈칸).
     """
     value = {}  # (요소, 컨텍스트) → 값
     for r in facts:
@@ -1676,7 +1683,8 @@ def edinet_record(facts: list[dict]) -> dict:
         if rec["treasury"] is None:
             rec["treasury"], rec["treasury_source"] = 0, "없음"
     contexts = [instant, f"{instant}_NonConsolidatedMember"]
-    rec["preferred"] = _edinet_preferred(value, contexts if consolidated else contexts[::-1], rec["shares"], rec["treasury"])
+    rec["preferred"] = _edinet_preferred(value, contexts if consolidated else contexts[::-1], rec["treasury"],
+                                         rec["treasury_source"])
 
     rec["prior"] = None
     if period != "FY":
