@@ -1529,6 +1529,42 @@ EDINET_CONTEXTS = {"FY": ("CurrentYearInstant", "CurrentYearDuration"), "HY": ("
                    "Q": ("CurrentQuarterInstant", "CurrentYTDDuration")}
 
 
+EDINET_RATIO_EXCLUDES_TREASURY = "2018-03-31"  # 이 결산일부터 대주주 지분율 분모가 '자기주식을 뺀 발행주식' (그 전은 포함)
+EDINET_MAX_TREASURY = 0.5  # 추정 자기주식이 발행주식의 이 비율을 넘으면(또는 음수면) 추정을 버림
+
+
+def _edinet_treasury_estimate(value: dict, base: str, end: str | None, shares) -> tuple:
+    """자기주식 표가 XBRL 숫자로 없는 서류(2018년 이전 등)의 자기주식 추정 = 발행주식수 − 유통주식수. 반환: (주식수, 출처) 또는 (None, "").
+    - 결산일이 2018-03-31 이후: 대주주 표 합계 보유주식 ÷ 합계 지분율 (2019년 이후 실제 값과 비교해 95%가 유통주식수의 0.1% 안)
+    - 그 전 또는 대주주 표가 없으면: (순자산 − 신주예약권 − 비지배지분) ÷ 1주당 순자산, IFRS는 지배주주 지분 ÷ 1주당 지배주주 지분
+      (95%가 2% 안. 결산 뒤 분할을 소급한 1주당 순자산·우선주 차감·종업원 신탁 주식 때문에 어긋나는 회사가 있음)"""
+    if not shares:
+        return None, ""
+    estimates = []
+    if end and end >= EDINET_RATIO_EXCLUDES_TREASURY:
+        held, ratio = _num(value.get(("jpcrp_cor:NumberOfSharesHeld", base))), _num(value.get(("jpcrp_cor:ShareholdingRatio", base)))
+        if held and ratio:
+            estimates.append((held / ratio, "추정(대주주 지분율)"))
+    for ctx in (base, f"{base}_NonConsolidatedMember"):
+        bps = _num(value.get(("jpcrp_cor:NetAssetsPerShareSummaryOfBusinessResults", ctx)))
+        net_assets = _num(value.get(("jppfs_cor:NetAssets", ctx)))
+        if bps and bps > 0 and net_assets is not None:
+            equity = (net_assets - (_num(value.get(("jppfs_cor:SubscriptionRightsToShares", ctx))) or 0)
+                      - (_num(value.get(("jppfs_cor:NonControllingInterests", ctx))) or 0))
+            estimates.append((equity / bps, "추정(1주당 순자산)"))
+            break
+        bps = _num(value.get(("jpcrp_cor:EquityAttributableToOwnersOfParentPerShareIFRSSummaryOfBusinessResults", ctx)))
+        equity = _num(value.get(("jpigp_cor:EquityAttributableToOwnersOfParentIFRS", ctx)))
+        if bps and bps > 0 and equity is not None:
+            estimates.append((equity / bps, "추정(1주당 순자산)"))
+            break
+    for outstanding, source in estimates:
+        treasury = shares - outstanding
+        if -0.002 * shares <= treasury <= EDINET_MAX_TREASURY * shares:  # 반올림 오차로 조금 음수인 것은 0
+            return max(round(treasury), 0), source
+    return None, ""
+
+
 def _edinet_name(name: str) -> str:
     """회사명 비교용: 전각·반각 통일, 株式会社·(株)·공백 제거."""
     name = unicodedata.normalize("NFKC", name or "")
@@ -1538,14 +1574,15 @@ def _edinet_name(name: str) -> str:
 def edinet_record(facts: list[dict]) -> dict:
     """유가증권보고서·반기보고서·분기보고서 한 건 → {종료일, 기간종류, 회계기준, 연결, 유동자산, 총부채, 비지배지분, 순이익,
     발행주식수, 자기주식 …}. 반기·분기의 순이익은 연초부터 누적 (반기 = 6개월).
-    "prior"(유가증권보고서만): 같은 보고서의 전기말 값 (재무상태표 전기말·손익 전기·주요 경영지표 전기말 발행주식수, 자기주식은 XBRL 숫자가
-    없어 None). 그 결산일 보고서를 못 받은 해(EDINET 10년 밖 등)를 채우는 데 씀.
+    "prior"(유가증권보고서만): 같은 보고서의 전기말 값 (재무상태표 전기말·손익 전기·주요 경영지표 전기말 발행주식수, 자기주식은 표가
+    없어 1주당 순자산으로 추정, 못 하면 None). 그 결산일 보고서를 못 받은 해(EDINET 10년 밖 등)를 채우는 데 씀.
 
     연결재무제표가 있으면 연결(컨텍스트 CurrentYearInstant 등), 없으면 별도(…_NonConsolidatedMember).
     발행주식수: '발행주식' 표의 기말 보통주 수 (시가총액은 보통주 가격이라 우선주·열후주는 뺌. 東邦亜鉛: 보통 1,377만 +
     A종 우선 300만 + B종 열후 1,754만 주), 없으면 주요 경영지표의 발행주식 총수.
     자기주식: '자기주식 등' 표에서 회사 자신 명의 행 (자회사·관계회사가 가진 상호보유주식은 빼고 자기 명의 + 타인 명의).
-    회사 행을 못 찾으면(상호 변경 등) 표의 합계, 표가 없으면 의결권 표의 자기보유 주식, 그것도 없으면 0.
+    회사 행을 못 찾으면(상호 변경 등) 표의 합계, 표가 없으면 의결권 표의 자기보유 주식, 그것도 없으면
+    대주주 지분율·1주당 순자산으로 추정 (_edinet_treasury_estimate, 2018년 이전 서류), 그래도 못 하면 0.
     """
     value = {}  # (요소, 컨텍스트) → 값
     for r in facts:
@@ -1578,22 +1615,31 @@ def edinet_record(facts: list[dict]) -> dict:
                                      "FilingDateInstant_OrdinaryShareMember")))
                      or pick(EDINET_SHARES, instant)[0])
 
-    # 자기주식 등 표: 행마다 이름(NameOfShareholder…)·합계(TotalNumberOfSharesHeld…), 컨텍스트 CurrentYearInstant_RowNMember 등
+    # 자기주식 등 표: 행마다 이름(NameOfShareholder…)·합계(TotalNumberOfSharesHeld…), 컨텍스트 CurrentYearInstant_RowNMember 등.
+    # 기준일 컨텍스트(RecordDateInstant…)로 적은 회사도 있음 (ディップ 2020-02) → 결산일 컨텍스트에 없을 때만 (두 번 세지 않게)
     me = _edinet_name(rec["name"])
-    own, total = None, _num(value.get(("jpcrp_cor:TotalNumberOfSharesHeldTreasurySharesEtc", instant)))
-    for (e, c), v in value.items():
-        if e == "jpcrp_cor:NameOfShareholderTreasurySharesEtc" and c.startswith(instant) and _edinet_name(v) == me:
-            own = (own or 0) + (_num(value.get(("jpcrp_cor:TotalNumberOfSharesHeldTreasurySharesEtc", c))) or 0)
-    voting = [_num(v) for (e, c), v in value.items()  # 의결권 표: 완전의결권 주식 중 자기보유주식 등
-              if e == "jpcrp_cor:NumberOfSharesIssuedSharesVotingRights" and c.startswith(instant) and "TreasuryShares" in c]
+    for ctx in (instant, "RecordDateInstant"):
+        raw_total = value.get(("jpcrp_cor:TotalNumberOfSharesHeldTreasurySharesEtc", ctx))  # '－'면 표는 있고 0주
+        own, total = None, _num(raw_total)
+        for (e, c), v in value.items():
+            if e == "jpcrp_cor:NameOfShareholderTreasurySharesEtc" and c.startswith(ctx) and _edinet_name(v) == me:
+                own = (own or 0) + (_num(value.get(("jpcrp_cor:TotalNumberOfSharesHeldTreasurySharesEtc", c))) or 0)
+        voting = [_num(v) for (e, c), v in value.items()  # 의결권 표: 완전의결권 주식 중 자기보유주식 등
+                  if e == "jpcrp_cor:NumberOfSharesIssuedSharesVotingRights" and c.startswith(ctx) and "TreasuryShares" in c]
+        if own is not None or raw_total is not None or any(voting):
+            break
     if own is not None:
         rec["treasury"], rec["treasury_source"] = own, "자기 명의 행"
     elif total is not None:
         rec["treasury"], rec["treasury_source"] = total, "표 합계"
     elif any(voting):
         rec["treasury"], rec["treasury_source"] = sum(v or 0 for v in voting), "의결권 표"
-    else:
-        rec["treasury"], rec["treasury_source"] = 0, "없음"
+    elif raw_total is not None:
+        rec["treasury"], rec["treasury_source"] = 0, "표 0주"
+    else:  # 2018년 이전 서류는 자기주식 표가 본문(TextBlock)에만 있음 → 대주주 지분율·1주당 순자산으로 추정
+        rec["treasury"], rec["treasury_source"] = _edinet_treasury_estimate(value, instant, rec["end"], rec["shares"])
+        if rec["treasury"] is None:
+            rec["treasury"], rec["treasury_source"] = 0, "없음"
 
     rec["prior"] = None
     if period != "FY":
@@ -1605,5 +1651,7 @@ def edinet_record(facts: list[dict]) -> dict:
     prior["minority"] = pick(EDINET_TAGS["minority"], "Prior1YearInstant")[0] if prior["basis"] == "연결" else 0
     prior["net_income"], _ = pick(EDINET_TAGS["net_income"], "Prior1YearDuration")
     prior["shares"] = pick(EDINET_SHARES, "Prior1YearInstant")[0]
+    prior["treasury"], prior["treasury_source"] = _edinet_treasury_estimate(value, "Prior1YearInstant", prior["end"],
+                                                                            prior["shares"])
     rec["prior"] = prior if prior["end"] and prior["current_assets"] is not None else None
     return rec

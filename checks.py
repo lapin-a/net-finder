@@ -153,6 +153,16 @@ pairs = [(sum(qs), annual[k]) for k, qs in quarters.items()
 off = sum(abs(s - a) > 0.01 * abs(a) for s, a in pairs) / len(pairs)
 check(f"한국 네 분기 순이익 합 ≈ 연간 (1% 넘게 어긋남 {off:.1%}, 기준 10% 미만)", off < 0.10)
 
+# 일본: 자기주식 표가 기준일 컨텍스트인 회사(ディップ), 표가 숫자로 없는 2016~2018년 결산은 대주주 지분율·1주당 순자산으로 추정
+jp_path = A / "edinet/연간.csv"
+if jp_path.exists():
+    jp_rows = load(jp_path)
+    dip = next((r for r in jp_rows if (r["종목코드"], r["결산일"]) == ("2379", "2020-02-29")), {})
+    check("ディップ 2020-02 자기주식 771.09만 주 (기준일 컨텍스트 표)", num(dip.get("자기주식")) == 7_710_900)
+    old = [r for r in jp_rows if "2016" <= r["결산일"][:4] <= "2018" and r["출처"] == "당기"]
+    none = sum(r["자기주식_출처"] == "없음" for r in old) / len(old)
+    check(f"일본 2016~2018년 결산 자기주식 '없음' {none:.1%} (기준 5% 미만)", none < 0.05)
+
 # ---------------------------------------------------------------- 목록 페이지
 
 page = A / "netnet_candidates.html"
