@@ -163,6 +163,34 @@ if jp_path.exists():
     old = [r for r in jp_rows if "2016" <= r["결산일"][:4] <= "2018" and r["출처"] == "당기"]
     none = sum(r["자기주식_출처"] == "없음" for r in old) / len(old)
     check(f"일본 2016~2018년 결산 자기주식 '없음' {none:.1%} (기준 5% 미만)", none < 0.05)
+    jp_at = {(r["종목코드"], r["결산일"]): r for r in jp_rows}
+
+    def jp(code, end, key):
+        return num(jp_at.get((code, end), {}).get(key))
+
+    check("토요타 2026-03 자기주식 27.61억 주", jp("7203", "2026-03-31", "자기주식") == 2_761_055_400)
+    check("닌텐도 2026-03 발행주식 12.87억 주 (보통주)", jp("7974", "2026-03-31", "발행주식수") == 1_287_260_000)
+    check("ロート製薬 2018-03 유동자산은 그해 보고서 값 1,144억 엔 (다음 해 소급 수정 1,100억 아님)",
+          jp("4527", "2018-03-31", "유동자산") == 114_428_000_000 and jp_at[("4527", "2018-03-31")]["출처"] == "당기")
+    check("우선주 몫 (1주당 순자산 역산): ヴィレッジヴァンガード A종 ≈ 17.4억, 東京電力 ≈ 9,986억, 토요타 0",
+          close(jp("2769", "2026-05-31", "우선주"), 1.74e9, rel=0.02)
+          and close(jp("9501", "2026-03-31", "우선주"), 998.6e9, rel=0.01) and jp("7203", "2026-03-31", "우선주") == 0)
+    jp_half = load(A / "edinet/반기.csv")
+    # 분기보고서는 2024-04 이후 시작하는 기간부터 폐지 → 반기말 2024-06-20까지는 2분기 보고서, 2024-06-30부터 반기보고서
+    by_source = {s: [r["결산일"] for r in jp_half if r["출처"] == s] for s in {r["출처"] for r in jp_half}}
+    check("일본 반기 출처는 서류 종류 (반기보고서·2분기 보고서만, DEI 'Q2' 값 아님), 2분기 보고서가 반기말이 앞섬",
+          set(by_source) == {"반기보고서", "2분기 보고서"} and max(by_source["2분기 보고서"]) < min(by_source["반기보고서"]),
+          f"{ {s: (min(d), max(d)) for s, d in by_source.items()} }")
+
+
+def dei_period(kind):  # DEI 기간 종류만 다른 최소 서류
+    facts = [{"要素ID": f"jpdei_cor:{k}", "コンテキストID": "FilingDateInstant", "値": v} for k, v in
+             (("TypeOfCurrentPeriodDEI", kind), ("CurrentPeriodEndDateDEI", "2025-03-31"), ("FilerNameInJapaneseDEI", "x"))]
+    return analysis.edinet_record(facts)["period"]
+
+
+check("EDINET DEI 기간 종류: 'FY40' → FY, 'HY' → HY, 'Q2' → Q2",
+      (dei_period("FY40"), dei_period("HY"), dei_period("Q2")) == ("FY", "HY", "Q2"))
 
 # ---------------------------------------------------------------- 목록 페이지
 

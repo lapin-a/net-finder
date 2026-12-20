@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import requests  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 
 from collectors import JQuantsClient, KrxClient  # noqa: E402
@@ -229,6 +230,8 @@ def jp(rows, volume, sectors, price_day: date):
             flags.append(f"반기 재무 ({r['결산일']})")
         if r["분할병합배율"]:
             flags.append(f"결산 뒤 주식수 ×{float(r['분할병합배율']):g} (분할·병합·증자 확인)")
+        if num(r.get("우선주")):
+            flags.append(f"우선주 몫 {num(r['우선주']) / 1e8:,.0f}억 엔 차감 (1주당 순자산 역산)")
         sector = sectors.get(r["종목코드"], "")
         if sector in JP_ASSET_HEAVY:
             flags.append(f"{sector}: 대출·판매용 부동산이 유동자산")
@@ -266,12 +269,15 @@ data = {
            "asof": f"주가 {us_month} 말 · 회사별 최신 분기 재무 (해외 기업은 최신 20-F·40-F·6-K)",
            "niLabel": "순이익(최근 4분기)", "rows": us(load(us_path), us_volume(us_month))},
 }
-jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=ROOT / "data/cache/jquants")
-jp_path = screen_edinet(["--price-date", date.today().isoformat()])  # 무료 플랜은 받을 수 있는 최신 거래일로 당겨짐
-jp_day = date.fromisoformat(jp_path.stem.split("_")[1])
-jp_sectors = {m["Code"][:4]: m.get("S33Nm", "") for m in jq.master() if m["Code"].endswith("0")}
-data["jp"] = {"label": "일본", "cur": "JPY", "asof": f"재무 회사별 최신 연간·반기 · 주가 {jp_day.isoformat()}",
-              "niLabel": "순이익(최근 연간)", "rows": jp(load(jp_path), jp_volume(jq, jp_day), jp_sectors, jp_day)}
+try:  # 일본은 J-Quants 키가 없거나 API 오류면 건너뛰고 한국·미국 탭만 만든다
+    jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=ROOT / "data/cache/jquants")
+    jp_path = screen_edinet(["--price-date", date.today().isoformat()])  # 무료 플랜은 받을 수 있는 최신 거래일로 당겨짐
+    jp_day = date.fromisoformat(jp_path.stem.split("_")[1])
+    jp_sectors = {m["Code"][:4]: m.get("S33Nm", "") for m in jq.master() if m["Code"].endswith("0")}
+    data["jp"] = {"label": "일본", "cur": "JPY", "asof": f"재무 회사별 최신 연간·반기 · 주가 {jp_day.isoformat()}",
+                  "niLabel": "순이익(최근 연간)", "rows": jp(load(jp_path), jp_volume(jq, jp_day), jp_sectors, jp_day)}
+except (ValueError, RuntimeError, requests.RequestException) as e:
+    print(f"일본 탭 건너뜀: {str(e)[:150]}", flush=True)
 tpl = (ROOT / "report/template.html").read_text(encoding="utf-8")
 out = A / "netnet_candidates.html"
 out.write_text(tpl.replace("/*DATA*/null", json.dumps(data, ensure_ascii=False)), encoding="utf-8")

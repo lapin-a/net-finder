@@ -2012,7 +2012,8 @@ def save_analysis(prefix: str, quarters: dict, annual: dict) -> None:
 
 
 EDINET_ANNUAL_FIELDS = ["종목코드", "회사명", "EDINET코드", "결산일", "제출일", "출처", "회계기준", "재무기준", "유동자산", "총부채",
-                        "비지배지분", "순유동자산", "순이익", "발행주식수", "자기주식", "자기주식_출처", "주당순유동자산", "docID"]
+                        "비지배지분", "우선주", "순유동자산", "순이익", "발행주식수", "자기주식", "자기주식_출처", "주당순유동자산",
+                        "docID"]
 EDINET_PRIOR = "전기말(다음 연도 보고서)"
 
 
@@ -2027,7 +2028,8 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
     half면 반기보고서(2024년 3월까지는 2분기 보고서)를 edinet/반기.csv에 (결산일 = 반기말, 순이익 = 반기 6개월, 전기말 없음).
     같은 회사·같은 결산일은 나중에 제출한 보고서. 이미 있는 파일의 다른 결산일 행은 그대로 둔다.
     보고서마다 전기말 값도 읽어, 그 결산일의 보고서 행이 없을 때만 채운다 (출처 '전기말(다음 연도 보고서)', 자기주식은 1주당 순자산으로 추정, 못 하면 빈칸).
-    순유동자산 = 유동자산 − 총부채 − 비지배지분. 주당순유동자산은 (발행주식수 − 자기주식)으로 나눔.
+    순유동자산 = 유동자산 − 총부채 − 비지배지분 − 우선주(1주당 순자산에서 역산, 반기보고서는 못 구해 빈칸).
+    주당순유동자산은 (발행주식수 − 자기주식)으로 나눔.
     종목코드는 증권코드 5자리 중 앞 4자리 (마지막 자리는 검사 숫자 0)."""
     docs, day = {}, start
     while day <= end:
@@ -2054,12 +2056,13 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
 
     def row(d, rec, source):
         ca, tl, nci = rec["current_assets"], rec["total_liabilities"], rec["minority"] or 0
-        ncav = ca - tl - max(nci, 0) if ca is not None and tl is not None else None
+        ncav = ca - tl - max(nci, 0) - (rec["preferred"] or 0) if ca is not None and tl is not None else None
         out_shares = rec["shares"] - (rec["treasury"] or 0) if rec["shares"] else None
         return {
             "종목코드": d["secCode"][:4], "회사명": d["filerName"], "EDINET코드": d["edinetCode"],
             "결산일": rec["end"], "제출일": d["submitDateTime"][:10], "출처": source, "회계기준": rec["standard"],
-            "재무기준": rec["basis"], "유동자산": ca, "총부채": tl, "비지배지분": nci, "순유동자산": ncav,
+            "재무기준": rec["basis"], "유동자산": ca, "총부채": tl, "비지배지분": nci, "우선주": rec["preferred"],
+            "순유동자산": ncav,
             "순이익": rec["net_income"], "발행주식수": rec["shares"], "자기주식": rec["treasury"],
             "자기주식_출처": rec["treasury_source"],
             "주당순유동자산": round(ncav / out_shares, 2) if ncav is not None and out_shares else None,
@@ -2104,7 +2107,8 @@ def screen_edinet(args: list[str]) -> Path:
     순이익은 최신 연간 (반기 순이익은 6개월이라 섞지 않음).
     시가총액 = 종가 × (상장주식수 − 자기주식). 상장주식수는 J-Quants MktCap ÷ 종가 (주가 기준일, 자기주식 포함).
     자기주식은 결산일 값이라 그 뒤 바뀐 상장주식수에 맞춤: 1.5배 넘게 바뀌면 분할·병합 배율만큼 곱하고,
-    그 안에서 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. MktCap이 없는 종목은 결산일 발행주식수로."""
+    그 안에서 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. MktCap이 없는 종목은 결산일 발행주식수로.
+    순유동자산은 우선주 몫을 뺀 값 (반기 재무는 우선주를 못 구해 최근 연간 값을 뺌)."""
     def opt(name, default):
         return _opt(args, name, default)
 
@@ -2126,7 +2130,12 @@ def screen_edinet(args: list[str]) -> Path:
     latest = {}
     for code, r in annual.items():
         h = half.get(code)
-        latest[code] = {**h, "순이익": r["순이익"], "보고서": "반기"} if h and h["결산일"] > r["결산일"] else {**r, "보고서": "연간"}
+        if h and h["결산일"] > r["결산일"]:
+            latest[code] = {**h, "순이익": r["순이익"], "보고서": "반기"}
+            if not h.get("우선주") and r.get("우선주") and h["순유동자산"]:  # 반기보고서엔 1주당 순자산이 없어 최근 연간 우선주 값
+                latest[code] |= {"우선주": r["우선주"], "순유동자산": float(h["순유동자산"]) - float(r["우선주"])}
+        else:
+            latest[code] = {**r, "보고서": "연간"}
     stages = {"전체": len(latest), "순유동자산>0·주가있음": 0, f"비율≤{max_ratio:g}": 0}
     passed = []
     for b in bars:
@@ -2152,7 +2161,8 @@ def screen_edinet(args: list[str]) -> Path:
             "회계기준": r["회계기준"], "재무기준": r["재무기준"], "종가": close, "시가총액": round(mktcap),
             "시가총액(자기주식포함)": round(close * listed), "상장주식수": round(listed), "자기주식": round(treasury),
             "분할병합배율": round(change, 3) if abs(change - 1) > 0.01 else "",
-            "유동자산": r["유동자산"], "총부채": r["총부채"], "비지배지분": r["비지배지분"], "순유동자산": ncav,
+            "유동자산": r["유동자산"], "총부채": r["총부채"], "비지배지분": r["비지배지분"], "우선주": r.get("우선주", ""),
+            "순유동자산": ncav,
             "주당순유동자산": round(ncav / (listed - treasury), 2), "시총÷순유동자산": round(ratio, 3),
             "순이익": r["순이익"], "거래대금": b.get("Va"),
         })
