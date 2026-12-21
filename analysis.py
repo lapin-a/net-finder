@@ -1571,6 +1571,56 @@ def _edinet_preferred(value: dict, contexts: list[str], treasury, treasury_sourc
     return None
 
 
+EDINET_HELD_TEXT = "jpcrp_cor:DisposalsOrHoldingOfAcquiredTreasurySharesTextBlock"
+_HELD_HEAD = re.compile(r"保有自己株式数?\s*(?:普通株式\s*)?(\(注\))?")
+_CELL = re.compile(r"\s*(\d{1,3}(?:,\d{3})+|\d{1,3}(?![\d,])|[-―—─ー]+)")  # 칸 하나: 쉼표 단위 숫자 또는 '－'
+_NOTE_NO = re.compile(r"\s*\d(?:[、,・.]\s*\d)*[.、]?\s*")  # (注) 뒤 각주 번호: 1 · 1、2 · 1.2.
+
+
+def _cells(s: str, n: int = 3) -> list:
+    out = []
+    for _ in range(n):
+        m = _CELL.match(s)
+        if not m:
+            break
+        out.append(0 if not m.group(1)[0].isdigit() else int(m.group(1).replace(",", "")))
+        s = s[m.end():]
+    return out
+
+
+def edinet_treasury_from_text(blocks: dict):
+    """본문 「取得自己株式の処理状況及び保有状況」 표의 '保有自己株式数' 당기 주식수(첫 칸). 표는 [당기 주식수, 처분가액, 当期間 주식수,
+    처분가액] 칸이 이어 붙어 있어 쉼표 단위로 숫자를 끊음 (425,510－425,510－ → 425,510). '－'면 0.
+    못 찾으면(표가 '該当事項はありません' 등) None.
+    '(注)' 뒤 각주 번호(1 · 2、3 · 1.2.)가 숫자에 붙으면 번호를 뗀 길이마다 후보를 만들고, 숫자로 안 읽히는 후보·10주 미만 후보
+    (다른 후보가 있을 때)는 버린 뒤 当期間 주식수와 가장 가까운 후보 (같으면 덜 뗀 쪽: '(注)782,151--'는 782,151).
+    2019~2020 결산 600건을 XBRL 자기주식 표와 비교: 97%가 0.1% 안 (나머지는 신탁 보유분 포함·기준일 등 정의 차이).
+    2018년 이전 서류는 자기주식 수가 XBRL 숫자 없이 본문에만 있음 → _edinet_treasury_estimate 대신 씀."""
+    for key, text in blocks.items():
+        if not key.startswith(EDINET_HELD_TEXT + "|"):
+            continue
+        text = unicodedata.normalize("NFKC", text)  # 전각 숫자·괄호·'－'를 반각으로
+        m = _HELD_HEAD.search(text)
+        if not m:
+            continue
+        rest = text[m.end():]
+        options = [_cells(rest)]
+        if m.group(1):
+            for cut in range(1, 9):  # 각주 번호로 볼 수 있는 앞부분 길이마다
+                if _NOTE_NO.fullmatch(rest[:cut]):
+                    options.append(_cells(rest[cut:]))
+        options = [o for o in options if o]
+        if any(o[0] >= 10 for o in options):
+            options = [o for o in options if o[0] >= 10]
+        if not options:
+            continue
+
+        def gap(o):  # 당기·当期間 주식수 차이 비율 (当期間이 '－'·없음이면 판단 못 함 → 0)
+            return abs(o[0] - o[2]) / max(o[0], o[2], 1) if len(o) == 3 and o[2] else 0
+        return min(options, key=gap)[0]  # 같으면 앞(덜 뗀 쪽)
+    return None
+
+
 def _edinet_treasury_estimate(value: dict, base: str, end: str | None, shares) -> tuple:
     """자기주식 표가 XBRL 숫자로 없는 서류(2018년 이전 등)의 자기주식 추정 = 발행주식수 − 유통주식수. 반환: (주식수, 출처) 또는 (None, "").
     - 결산일이 2018-03-31 이후: 대주주 표 합계 보유주식 ÷ 합계 지분율 (2019년 이후 실제 값과 비교해 95%가 유통주식수의 0.1% 안)
@@ -1611,7 +1661,7 @@ def _edinet_name(name: str) -> str:
     return re.sub(r"株式会社|\(株\)|\s", "", name)
 
 
-def edinet_record(facts: list[dict]) -> dict:
+def edinet_record(facts: list[dict], texts=None) -> dict:
     """유가증권보고서·반기보고서·분기보고서 한 건 → {종료일, 기간종류, 회계기준, 연결, 유동자산, 총부채, 비지배지분, 순이익,
     발행주식수, 자기주식 …}. 반기·분기의 순이익은 연초부터 누적 (반기 = 6개월).
     "prior"(유가증권보고서만): 같은 보고서의 전기말 값 (재무상태표 전기말·손익 전기·주요 경영지표 전기말 발행주식수, 자기주식은 표가
@@ -1622,6 +1672,7 @@ def edinet_record(facts: list[dict]) -> dict:
     A종 우선 300만 + B종 열후 1,754만 주), 없으면 주요 경영지표의 발행주식 총수.
     자기주식: '자기주식 등' 표에서 회사 자신 명의 행 (자회사·관계회사가 가진 상호보유주식은 빼고 자기 명의 + 타인 명의).
     회사 행을 못 찾으면(상호 변경 등) 표의 합계, 표가 없으면 의결권 표의 자기보유 주식, 그것도 없으면
+    유가증권보고서면 본문의 '保有自己株式数' (texts: 본문 글을 돌려주는 함수, edinet_treasury_from_text), 그것도 없으면
     대주주 지분율·1주당 순자산으로 추정 (_edinet_treasury_estimate, 2018년 이전 서류), 그래도 못 하면 0.
     우선주(preferred): 보통주보다 앞서는 주식의 몫을 1주당 순자산에서 역산 (_edinet_preferred). 없으면 0, 못 구하면 None
     (그러면 순유동자산도 빈칸).
@@ -1678,8 +1729,12 @@ def edinet_record(facts: list[dict]) -> dict:
         rec["treasury"], rec["treasury_source"] = sum(v or 0 for v in voting), "의결권 표"
     elif raw_total is not None:
         rec["treasury"], rec["treasury_source"] = 0, "표 0주"
-    else:  # 2018년 이전 서류는 자기주식 표가 본문(TextBlock)에만 있음 → 대주주 지분율·1주당 순자산으로 추정
-        rec["treasury"], rec["treasury_source"] = _edinet_treasury_estimate(value, instant, rec["end"], rec["shares"])
+    else:  # 2018년 이전 서류는 자기주식 표가 본문(TextBlock)에만 있음 → 본문 保有自己株式数, 없으면 대주주 지분율·1주당 순자산으로 추정
+        held = edinet_treasury_from_text(texts()) if texts and period == "FY" else None
+        if held is not None:
+            rec["treasury"], rec["treasury_source"] = held, "본문 표"
+        else:
+            rec["treasury"], rec["treasury_source"] = _edinet_treasury_estimate(value, instant, rec["end"], rec["shares"])
         if rec["treasury"] is None:
             rec["treasury"], rec["treasury_source"] = 0, "없음"
     contexts = [instant, f"{instant}_NonConsolidatedMember"]

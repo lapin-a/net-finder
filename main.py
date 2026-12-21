@@ -2028,6 +2028,8 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
     half면 반기보고서(2024년 3월까지는 2분기 보고서)를 edinet/반기.csv에 (결산일 = 반기말, 순이익 = 반기 6개월, 전기말 없음).
     같은 회사·같은 결산일은 나중에 제출한 보고서. 이미 있는 파일의 다른 결산일 행은 그대로 둔다.
     보고서마다 전기말 값도 읽어, 그 결산일의 보고서 행이 없을 때만 채운다 (출처 '전기말(다음 연도 보고서)', 자기주식은 1주당 순자산으로 추정, 못 하면 빈칸).
+    자기주식 표가 XBRL 숫자로 없는 유가증권보고서(2018년 이전)는 본문 '保有自己株式数'를 읽음 (서류를 한 번 더 받음, docs_text 캐시).
+    못 받은 서류·본문은 edinet/{연간,반기}_실패.csv (이번에 다룬 서류만 새 결과로 바꿈).
     순유동자산 = 유동자산 − 총부채 − 비지배지분 − 우선주(1주당 순자산에서 역산). 우선주 몫을 못 구하면(반기보고서·전기말 등)
     우선주·순유동자산·주당순유동자산 모두 빈칸.
     주당순유동자산은 (발행주식수 − 자기주식)으로 나눔.
@@ -2044,11 +2046,19 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
         day += timedelta(days=1)
     print(f"{'반기' if half else '유가증권'}보고서 {len(docs)}건 ({start} ~ {end})", flush=True)
 
+    text_failed = []  # 본문(자기주식 표)을 못 받아 추정으로 남은 서류
+
     def one(d):
+        def texts():  # 2018년 이전 서류 자기주식: 본문 표 (못 받으면 추정으로)
+            try:
+                return edinet.text_blocks(d["docID"])
+            except (RuntimeError, requests.RequestException) as e:
+                text_failed.append((d, f"본문: {str(e)[:150]}"))
+                return {}
         try:
-            return d, analysis.edinet_record(edinet.facts(d["docID"]))
+            return d, analysis.edinet_record(edinet.facts(d["docID"]), texts)
         except (RuntimeError, requests.RequestException) as e:
-            return d, {"error": str(e)[:80]}
+            return d, {"error": str(e)[:150]}
 
     kind = "반기" if half else "연간"
     path = DATA_DIR / f"analysis/edinet/{kind}.csv"
@@ -2076,7 +2086,7 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
             if i % 500 == 0:
                 print(f"  {i}/{len(docs)}", flush=True)
             if "error" in rec:
-                failed.append((d["secCode"], rec["error"]))
+                failed.append((d, rec["error"]))
                 continue
             if not half:
                 rec["end"] = d["periodEnd"]
@@ -2091,8 +2101,17 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
             added += key not in rows
             rows[key] = r
     print(f"전기말 값으로 새로 채운 결산일 {added}건", flush=True)
-    if failed:
-        print(f"못 읽음 {len(failed)}건 (예: {failed[0]})", flush=True)
+    # 실패 목록 (EDINET은 약 10년 지난 서류부터 사라짐 → 다시 받을 서류). 이번에 다룬 서류는 새 결과로 바꾸고 나머지는 그대로
+    fail_path, done = DATA_DIR / f"analysis/edinet/{kind}_실패.csv", {d["docID"] for d in docs.values()}
+    fails = [r for r in (_load_csv(fail_path) if fail_path.exists() else []) if r["docID"] not in done]
+    fails += [{"종목코드": (d.get("secCode") or "")[:4], "회사명": d.get("filerName"), "docID": d["docID"],
+               "제출일": (d.get("submitDateTime") or "")[:10], "기간말": d.get("periodEnd"), "오류": err}
+              for d, err in failed + text_failed]
+    if fails or fail_path.exists():
+        save_csv(f"analysis/edinet/{kind}_실패.csv", sorted(fails, key=lambda r: (r["제출일"], r["docID"])),
+                 ["종목코드", "회사명", "docID", "제출일", "기간말", "오류"])
+    if failed or text_failed:
+        print(f"못 읽음 {len(failed)}건 · 본문 못 받음 {len(text_failed)}건 (예: {(failed + text_failed)[0][1][:80]})", flush=True)
     out = sorted(rows.values(), key=lambda r: (r["종목코드"], r["결산일"]))
     save_csv(f"analysis/edinet/{kind}.csv", out, EDINET_ANNUAL_FIELDS)
     blank = Counter(k for r in out for k in ("유동자산", "총부채", "발행주식수") if r[k] in (None, ""))
@@ -2106,7 +2125,7 @@ JP_MAX_AGE = 550  # 결산일이 주가 기준일보다 이만큼(일) 넘게 �
 def screen_edinet(args: list[str]) -> Path:
     """일본 넷넷 스크리너 (비율 조건만). 옵션: --price-date YYYY-MM-DD (기본: 받을 수 있는 최신 거래일), --ratio R (기본 2/3).
     재무: 회사별로 주가 기준일 전에 제출된 최신 재무상태표 (edinet/연간.csv·반기.csv 중 결산일이 늦은 쪽),
-    순이익은 최신 연간 (반기 순이익은 6개월이라 섞지 않음).
+    순이익은 최신 연간 (반기 순이익은 6개월이라 섞지 않음), 순이익상태는 최신 연간과 3년 전 연간 비교 (흑자·흑자전환·적자전환·적자지속).
     시가총액 = 종가 × (상장주식수 − 자기주식). 상장주식수는 J-Quants MktCap ÷ 종가 (주가 기준일, 자기주식 포함).
     자기주식은 결산일 값이라 그 뒤 바뀐 상장주식수에 맞춤: 1.5배 넘게 바뀌면 분할·병합 배율만큼 곱하고,
     그 안에서 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. MktCap이 없는 종목은 결산일 발행주식수로.
@@ -2129,6 +2148,17 @@ def screen_edinet(args: list[str]) -> Path:
         return out
 
     annual, half = newest("연간"), newest("반기")
+    history = {}  # 종목코드 → {결산일: 순이익} (순이익 상태: 최근 연간과 3년 전 연간 비교, 한국·미국과 같은 기준)
+    for r in _load_csv(DATA_DIR / "analysis/edinet/연간.csv"):
+        if r["순이익"] not in ("", None):
+            history.setdefault(r["종목코드"], {})[r["결산일"]] = float(r["순이익"])
+
+    def profit_status(code, end, ni):
+        past = [(d, v) for d, v in history.get(code, {}).items()
+                if abs((date.fromisoformat(d) - date.fromisoformat(end)).days + 3 * 365) <= 45]  # 3년 전 결산 (±45일)
+        if not past or ni in ("", None):
+            return ""
+        return analysis._growth_columns(float(ni), past[0][1], 3)["순이익상태_3년"] or ""
     latest = {}
     for code, r in annual.items():
         h = half.get(code)
@@ -2169,7 +2199,8 @@ def screen_edinet(args: list[str]) -> Path:
             "유동자산": r["유동자산"], "총부채": r["총부채"], "비지배지분": r["비지배지분"], "우선주": r.get("우선주", ""),
             "순유동자산": ncav,
             "주당순유동자산": round(ncav / (listed - treasury), 2), "시총÷순유동자산": round(ratio, 3),
-            "순이익": r["순이익"], "거래대금": b.get("Va"),
+            "순이익": r["순이익"], "순이익상태": profit_status(r["종목코드"], annual[r["종목코드"]]["결산일"], r["순이익"]),
+            "거래대금": b.get("Va"),
         })
     passed.sort(key=lambda x: x["시총÷순유동자산"])
     print(f"재무 회사별 최신 연간·반기 (반기가 더 최근 {sum(r['보고서'] == '반기' for r in latest.values())}곳) / 주가 기준일 {day}")

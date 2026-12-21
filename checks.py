@@ -160,10 +160,14 @@ if jp_path.exists():
     jp_rows = load(jp_path)
     dip = next((r for r in jp_rows if (r["종목코드"], r["결산일"]) == ("2379", "2020-02-29")), {})
     check("ディップ 2020-02 자기주식 771.09만 주 (기준일 컨텍스트 표)", num(dip.get("자기주식")) == 7_710_900)
+    jp_at = {(r["종목코드"], r["결산일"]): r for r in jp_rows}
     old = [r for r in jp_rows if "2016" <= r["결산일"][:4] <= "2018" and r["출처"] == "당기"]
     none = sum(r["자기주식_출처"] == "없음" for r in old) / len(old)
     check(f"일본 2016~2018년 결산 자기주식 '없음' {none:.1%} (기준 5% 미만)", none < 0.05)
-    jp_at = {(r["종목코드"], r["결산일"]): r for r in jp_rows}
+    text = sum(r["자기주식_출처"] == "본문 표" for r in old) / len(old)
+    check(f"일본 2016~2018년 결산 자기주식 '본문 표' {text:.1%} (기준 80% 이상, 나머지는 추정)", text >= 0.8)
+    check("ワールド 2018-03 자기주식 1.49억 주는 본문 표 값", jp_at.get(("3612", "2018-03-31"), {}).get("자기주식_출처") == "본문 표"
+          and num(jp_at.get(("3612", "2018-03-31"), {}).get("자기주식")) == 148_937_513)
 
     def jp(code, end, key):
         return num(jp_at.get((code, end), {}).get(key))
@@ -207,6 +211,17 @@ check("우선주 몫: 보통 100주 → 1000 − 8×100 = 200, 우선주 없음 
        preferred({"ClassAPreferredSharesMember": 5}),
        preferred({"OrdinaryShareMember": 100, "ClassAPreferredSharesMember": 5}, "추정(1주당 순자산)"))
       == (200, 0, None, None))
+
+def held(text):  # 「取得自己株式の処理状況及び保有状況」 본문만 있는 최소 서류
+    return analysis.edinet_treasury_from_text({analysis.EDINET_HELD_TEXT + "|C": text})
+
+
+check("본문 표 保有自己株式数: 그냥·전각·'－'·각주 번호 붙음 (注)1557,958·(注)2、31,462,769·(注)782,151·표 없음",
+      (held("保有自己株式数425,510－425,510－"), held("保有自己株式数４２５，５１０－４２５，５１０－"), held("保有自己株式数－－－－"),
+       held("保有自己株式数(注)1557,958－557,958－"), held("保有自己株式数(注)2、31,462,769－1,462,769－"),
+       held("保有自己株式数(注)782,151－－"), held("該当事項はありません。"))
+      == (425_510, 425_510, 0, 557_958, 1_462_769, 782_151, None))
+
 
 # ---------------------------------------------------------------- 목록 페이지
 

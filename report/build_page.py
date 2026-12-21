@@ -239,7 +239,7 @@ def jp(rows, volume, sectors, price_day: date):
             "code": r["종목코드"], "name": r["회사명"],
             "ratio": num(r["시총÷순유동자산"]), "price": num(r["종가"]),
             "ncavps": num(r["주당순유동자산"]), "mcap": num(r["시가총액"]), "ncav": num(r["순유동자산"]),
-            "ni": num(r["순이익"]), "status": "", "flags": flags,
+            "ni": num(r["순이익"]), "status": r.get("순이익상태", ""), "flags": flags,
             "vol": round(volume.get(r["종목코드"], 0)), "kind": "",
         })
     return out
