@@ -16,6 +16,7 @@
   공통  detect-splits → adjust-splits (analyze-dart-batch가 분할 반영 열을 지움)
   미국  screen-edgar --no-buyback --no-profit (페이지가 읽는 최신 월 결과)
   일본  analyze-edinet-batch 최근 35일 (연간·반기)
+        collect-jquants (J-Quants 일봉·결산단신 재무정보를 플랜 기간에서 없는 날만 받아 data/cache/jquants에 쌓음)
 시작 전에 data/analysis를 data/backup_weekly로 복사하고, 데이터 단계가 하나라도 실패하면 거기서 멈추고 백업으로 되돌린 뒤
 (예전 재무 + 새 주가로) 페이지를 만들어 올린다. 끝에 checks.py 결과를 로그에 남긴다 (실패해도 올리기는 함).
 """
@@ -79,6 +80,7 @@ def data_steps() -> list[tuple[str, list[str]]]:
     start, end = (today - timedelta(days=35)).isoformat(), (today - timedelta(days=1)).isoformat()
     steps += [("edinet", py("main.py", "analyze-edinet-batch", start, end)),
               ("edinet_half", py("main.py", "analyze-edinet-batch", start, end, "--half"))]
+    steps += [("jquants", py("main.py", "collect-jquants"))]  # 일본 일봉·결산단신을 쌓음 (Free 2년 치만 열려 있어 매주)
     return steps
 
 

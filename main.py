@@ -36,6 +36,7 @@
     python main.py analyze-edinet-batch 2025-11-01 2026-10-31 --half   # 반기보고서(2024년 3월까지는 2분기 보고서) → edinet/반기.csv
     python main.py screen-edinet                 # 일본 넷넷: J-Quants 최신 일봉(Free는 12주 전) + 그때 제출돼 있던 최신 재무상태표(연간·반기)
     python main.py screen-edinet --price-date 2026-07-31 --ratio 1
+    python main.py collect-jquants              # 일본 J-Quants 일봉·결산단신 재무정보를 플랜 기간(Free: 12주 전 ~ 2년 12주 전)에서 없는 날만 받아 쌓음 (매주 실행)
 
     # 넷넷 스크리너 (analyze-dart-batch 결과 + KRX 종가·시가총액)
     python main.py screen-dart                   # 최신 연도, 기본 조건
@@ -2122,6 +2123,38 @@ SPLIT_GAP = 1.5  # 결산일 발행주식수와 주가 기준일 상장주식수
 JP_MAX_AGE = 550  # 결산일이 주가 기준일보다 이만큼(일) 넘게 앞서면 뺌 (상장 폐지 회사·다시 쓰인 종목코드)
 
 
+def collect_jquants() -> None:
+    """J-Quants 일봉(daily)·결산단신 재무정보(fins)를 플랜이 열어 둔 기간의 평일마다 받아 data/cache/jquants/{daily,fins}/날짜.json에 쌓는다.
+    이미 있는 날은 건너뛰고, 기간 밖으로 밀려난 예전 날도 지우지 않음 (Free 플랜은 2년 치만 열려 있어 매주 실행해야 과거가 이어짐).
+    날마다 일봉 여러 쪽 + 재무정보 1건 (분당 5건 → 처음 2년 치는 약 4시간, 그 뒤 매주 5일 치 약 10분). 한 날이 오류면 건너뛰고 다음 실행 때 다시."""
+    jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=DATA_DIR / "cache/jquants")
+    start, end = jq.coverage()
+    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    days = [d for d in days if d.weekday() < 5]
+    have = {kind: set(jq.stored(kind)) for kind in ("daily", "fins")}
+    todo = [d for d in days if d not in have["daily"] or d not in have["fins"]]
+    print(f"플랜 기간 {start} ~ {end} · 평일 {len(days)}일 중 받을 날 {len(todo)}일", flush=True)
+    errors = []
+    for i, day in enumerate(todo, 1):
+        for kind, get in (("daily", jq.daily), ("fins", jq.fins_summary)):
+            if day in have[kind]:
+                continue
+            try:
+                get(day)
+            except (RuntimeError, requests.RequestException) as e:
+                errors.append(f"{day} {kind}: {str(e)[:120]}")
+        if i % 20 == 0:
+            print(f"  {i}/{len(todo)} ({day})", flush=True)
+    for kind, name in (("daily", "일봉"), ("fins", "재무정보")):
+        stored = jq.stored(kind)
+        with_rows = [d for d in stored if (DATA_DIR / f"cache/jquants/{kind}/{d}.json").stat().st_size > 2]
+        missing = [d for d in days if d not in set(stored)]
+        print(f"{name}: 쌓인 날 {stored[0] if stored else '-'} ~ {stored[-1] if stored else '-'} · {len(stored)}일 "
+              f"(자료 있는 날 {len(with_rows)}) · 플랜 기간 중 빠진 평일 {len(missing)}", flush=True)
+    if errors:
+        print(f"오류 {len(errors)}건 (다음 실행 때 다시): " + " / ".join(errors[:5]), flush=True)
+
+
 def screen_edinet(args: list[str]) -> Path:
     """일본 넷넷 스크리너 (비율 조건만). 옵션: --price-date YYYY-MM-DD (기본: 받을 수 있는 최신 거래일), --ratio R (기본 2/3).
     재무: 회사별로 주가 기준일 전에 제출된 최신 재무상태표 (edinet/연간.csv·반기.csv 중 결산일이 늦은 쪽),
@@ -2294,6 +2327,9 @@ def main(argv: list[str]) -> None:
 
     elif cmd == "screen-edinet":
         screen_edinet(args)
+
+    elif cmd == "collect-jquants":
+        collect_jquants()
 
     elif cmd == "analyze-edinet-batch":
         analyze_edinet_batch(EdinetClient(os.getenv("EDINET_API_KEY", ""), cache_dir=DATA_DIR / "cache/edinet"),

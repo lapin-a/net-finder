@@ -54,17 +54,43 @@ class JQuantsClient:
             if not key:
                 return rows
 
-    def daily(self, day: date) -> list[dict]:
-        """그날 전 종목 일봉 (Code 5자리, C 종가, Va 거래대금, MktCap 백만 엔 = 종가 × 상장주식수 등).
-        휴장일이면 빈 리스트. 빈 응답은 아직 안 풀린 날일 수 있어 최근 100일 안이면 저장하지 않음."""
-        cache = self.cache_dir / f"daily/{day.isoformat()}.json" if self.cache_dir else None
+    def _by_date(self, kind: str, path: str, day: date) -> list[dict]:
+        """그날 전 종목 자료를 {cache_dir}/{kind}/{날짜}.json에 쌓아 두고 읽음 (지우지 않음: Free 플랜은 2년 치만 열려 있어 지난 날은 다시 못 받음).
+        빈 응답(휴장일)은 아직 안 풀린 날일 수 있어 최근 100일 안이면 저장하지 않음."""
+        cache = self.cache_dir / f"{kind}/{day.isoformat()}.json" if self.cache_dir else None
         if cache and cache.exists():
             return json.loads(cache.read_text(encoding="utf-8"))
-        rows = self._paged("equities/bars/daily", date=day.isoformat())
+        rows = self._paged(path, date=day.isoformat())
         if cache and (rows or date.today() - day > timedelta(days=100)):
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
         return rows
+
+    def stored(self, kind: str) -> list[date]:
+        """쌓아 둔 날짜 (빈 날 포함)."""
+        folder = self.cache_dir / kind if self.cache_dir else None
+        return sorted(date.fromisoformat(f.stem) for f in folder.glob("*.json")) if folder and folder.exists() else []
+
+    def daily(self, day: date) -> list[dict]:
+        """그날 전 종목 일봉 (Code 5자리, C 종가, Va 거래대금, MktCap 백만 엔 = 종가 × 상장주식수 등). 휴장일이면 빈 리스트."""
+        return self._by_date("daily", "equities/bars/daily", day)
+
+    def fins_summary(self, day: date) -> list[dict]:
+        """그날 공시된 결산단신 재무정보 (fins/summary: DiscDate 공시일, Code, DocType, CurPerType 1Q~FY, CurPerEn 기간말,
+        Sales·OP·NP 매출·영업이익·순이익, TA 총자산, Eq 자기자본, BPS, ShOutFY 발행주식수(자기주식 포함), TrShFY 자기주식 등).
+        유동자산·부채 항목은 없어 넷넷 계산은 EDINET으로 하고 이 자료는 1·3분기 실적·주식수 확인용으로 쌓음."""
+        return self._by_date("fins", "fins/summary", day)
+
+    def coverage(self) -> tuple[date, date]:
+        """플랜이 열어 둔 기간 (Free: 12주 전 ~ 2년 12주 전). 범위 밖 날짜를 한 번 요청해 오류 문구에서 읽음."""
+        try:
+            self._get("equities/bars/daily", date="2000-01-04")
+        except RuntimeError as e:
+            m = re.search(r"covers the following dates: (\d{4}-\d\d-\d\d) ~ (\d{4}-\d\d-\d\d)", str(e))
+            if m:
+                return date.fromisoformat(m[1]), date.fromisoformat(m[2])
+            raise
+        raise RuntimeError("J-Quants 플랜 기간을 알 수 없습니다 (범위 밖 요청이 성공함)")
 
     def last_trading_day(self, on_or_before: date) -> tuple[date, list[dict]]:
         """해당 날짜 또는 그 이전 가장 가까운, 자료가 있는 거래일과 그날 일봉 (Free 플랜은 12주 전까지만 있음)."""
