@@ -8,7 +8,7 @@
 윈도우 작업 스케줄러 'net-finder-filings'가 매주 토요일 13:00에(미국 13D·13G 금요일 마감 = 겨울 토요일 12:00 뒤) `report/filings.cmd`로 실행. 로그 data/logs/filings.log
 원문: 국내 DART(list.json·document.xml), 미국 SEC EDGAR, 일본 EDINET + TDnet(약 한 달만 열림)
 대상: 국내 KRX 시가총액 상위 40, 미국 SEC company_tickers.json 앞 25곳(시가총액 순), 일본 J-Quants 최신 일봉 시가총액 상위 40(12주 전 기준)
-결과: data/filings/<시작일>/index.json (회사별 공시 목록·오류) + 공시마다 글자만 뽑은 .txt
+결과: data/filings/<시작일>/index.json (회사별 공시 목록·오류) + 공시마다 글자만 뽑은 .txt + indicators.md (경제 지표 표, report/indicators.py)
 출처가 하나라도 실패하면 index.json의 '오류'에 남기고, 문서에도 '공시 없음'이 아니라 '확인 못 함'으로 적게 함.
 """
 import html
@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 from collectors import EdinetClient, JQuantsClient, KrxClient  # noqa: E402
+from report.indicators import table  # noqa: E402
 
 DATA = ROOT / "data"
 LOG = DATA / "logs/filings.log"
@@ -257,10 +258,14 @@ class Collector:
     def run(self) -> Path:
         for old in self.dir.glob("*.txt"):  # 다시 실행하면 새로 받음
             old.unlink()
-        with ThreadPoolExecutor(3) as pool:  # 서버가 서로 달라 나라별로 동시에
+        with ThreadPoolExecutor(4) as pool:  # 서버가 서로 달라 나라별로 동시에
             pool.submit(self.guard, "국내 전체", self.korea)
             pool.submit(self.guard, "미국 전체", self.us)
+            macro = pool.submit(self.guard, "경제지표 전체", table, self.start, self.end)
             jp_day = pool.submit(self.guard, "일본 전체", self.japan).result()
+        macro_table, macro_errors = macro.result() or ("", [])
+        self.errors += macro_errors
+        (self.dir / "indicators.md").write_text(macro_table, encoding="utf-8")
         out = {"기간": [self.start.isoformat(), self.end.isoformat()], "일본_시가총액_기준일": jp_day,
                "오류": self.errors, "회사": self.companies}
         path = self.dir / "index.json"
@@ -286,7 +291,8 @@ def prompt(index: Path, start: date, end: date, mark: str = "") -> str:
 3. 표 열은 날짜, 회사(원문 링크), 한 줄 요약, 확인 수준입니다. 숫자는 원문에 있는 것만 쓰세요.
 4. 상위권 밖의 큰 건은 WebSearch로 찾아 넣을 수 있습니다. 원문이 아니면 '회사 발표로 확인' 또는 '보도로 확인'으로 표시하세요.
 5. index.json의 '오류'에 있는 회사·출처는 '공시 없음'이 아니라 '확인 못 함'으로 적으세요. '공시'가 빈 회사만 공시가 없다고 적고, '제외한_일상_공시'가 있으면 주요 공시가 없다고 적으세요.
-6. 일본 시가총액 순위는 index.json의 기준일 값이라고 적으세요. 주가 방향에 대한 판단은 담지 마세요.
+6. '일본 대형주' 다음에 '이번 주 경제 지표' 섹션을 두고, {(index.parent / "indicators.md").relative_to(ROOT).as_posix()} 의 표를 숫자·날짜·순서·링크 그대로 넣으세요. 파일이 비어 있으면 '확인 못 함'이라고 적으세요. 표 앞에는 '금리와 환율은 지난주 마지막 값과 이번 주 마지막 값, 물가는 가장 최근 두 달 값입니다. 물가 상승률은 지수에서 계산했습니다.'만 적고, 움직인 이유·전망·평가는 쓰지 마세요.
+7. 일본 시가총액 순위는 index.json의 기준일 값이라고 적으세요. 주가 방향에 대한 판단은 담지 마세요.
 
 마지막 줄에 성공하면 'CREATED <문서 링크>', 실패하면 'FAILED: <이유>'만 출력하세요."""
 
