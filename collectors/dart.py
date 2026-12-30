@@ -12,6 +12,8 @@ from pathlib import Path
 
 import requests
 
+from ._hide import hide_key
+
 BASE_URL = "https://opendart.fss.or.kr/api"
 
 
@@ -25,7 +27,13 @@ class DartClient:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.session = requests.Session()
 
-    def _get(self, path: str, retries: int = 4, **params) -> requests.Response:
+    def _get(self, path: str, **params) -> requests.Response:
+        try:
+            return self._request(path, **params)
+        except requests.RequestException as e:
+            raise hide_key(e, self.api_key) from None
+
+    def _request(self, path: str, retries: int = 4, **params) -> requests.Response:
         params["crtfc_key"] = self.api_key
         for attempt in range(retries + 1):
             try:

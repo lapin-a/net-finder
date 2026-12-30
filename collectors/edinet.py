@@ -13,6 +13,8 @@ from pathlib import Path
 
 import requests
 
+from ._hide import hide_key
+
 BASE_URL = "https://api.edinet-fsa.go.jp/api/v2"
 FACT_FIELDS = ["要素ID", "コンテキストID", "単位", "値"]  # CSV 9열 중 계산에 쓰는 열만 캐시
 TEXT_BLOCKS = ("jpcrp_cor:TreasurySharesEtcTextBlock",  # 자기주식 등 표
@@ -28,7 +30,13 @@ class EdinetClient:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.session = requests.Session()
 
-    def _get(self, path: str, retries: int = 4, **params) -> requests.Response:
+    def _get(self, path: str, **params) -> requests.Response:
+        try:
+            return self._request(path, **params)
+        except requests.RequestException as e:
+            raise hide_key(e, self.api_key) from None
+
+    def _request(self, path: str, retries: int = 4, **params) -> requests.Response:
         params["Subscription-Key"] = self.api_key
         for attempt in range(retries + 1):
             try:
