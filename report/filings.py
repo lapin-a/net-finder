@@ -3,6 +3,7 @@
     python report/filings.py                          # 지난 토요일~금요일, 원문을 모으고 문서까지
     python report/filings.py --collect-only           # 원문만 모음
     python report/filings.py --start 2026-12-19       # 그 토요일부터 7일
+    python report/filings.py --mail <링크>            # 그 링크를 메일로만 보냄
     python report/filings.py --test                   # 문서 제목 앞에 [시험]을 붙임
 
 윈도우 작업 스케줄러 'net-finder-filings'가 매주 토요일 13:00에(미국 13D·13G 금요일 마감 = 겨울 토요일 12:00 뒤) `report/filings.cmd`로 실행. 로그 data/logs/filings.log
@@ -17,6 +18,8 @@ import json
 import os
 import re
 import shutil
+import smtplib
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,7 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 from pathlib import Path
 
 import requests
@@ -61,6 +65,29 @@ def plain(markup: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def reason(e: Exception) -> str:
+    """기록해도 되는 오류 설명. requests 오류 문구에는 API 키가 든 주소가 섞이므로 종류와 상태 코드만 남김."""
+    if isinstance(e, requests.RequestException):
+        return type(e).__name__ + (f" HTTP {e.response.status_code}" if e.response is not None else "")
+    text = re.sub(r"https?://\S+", "<주소>", str(e))
+    for name, value in os.environ.items():
+        if value and re.search("KEY|PASSWORD|SECRET", name):
+            text = text.replace(value, "<키>")
+    return f"{type(e).__name__} {text[:150]}"
+
+
+def exhibits(page: str) -> list[str]:
+    """SEC 제출 목록 페이지(-index.htm)에서 종류가 EX-99인 첨부의 파일 이름 (보도자료). 이름 규칙은 회사마다 달라 종류로 찾음."""
+    out = []
+    for tr in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", page):
+        cells = re.findall(r"(?is)<td[^>]*>(.*?)</td>", tr)
+        if len(cells) >= 4 and plain(cells[3]).upper().startswith("EX-99"):
+            link = re.search(r'href="[^"]*/([^"/]+\.(?:html?|txt))"', cells[2], re.I)
+            if link:
+                out.append(link[1])
+    return out
+
+
 def get(url: str, **kw) -> requests.Response:
     for attempt in range(4):
         try:
@@ -87,16 +114,19 @@ class Collector:
         try:
             return func(*args)
         except Exception as e:  # noqa: BLE001
-            self.errors.append(f"{label}: {type(e).__name__} {re.sub(r'https?://[^ ]+', '<주소>', str(e))[:150]}")
+            self.errors.append(f"{label}: {reason(e)}")
             return None
 
-    def save(self, name: str, text: str) -> str:
+    def save(self, name: str, *parts: str) -> str:
+        """본문과 첨부를 각각 MAX_TEXT까지 저장. 자른 곳은 표시."""
         path = self.dir / f"{name}.txt"
-        path.write_text(text[:MAX_TEXT], encoding="utf-8")
+        path.write_text("\n\n".join(t if len(t) <= MAX_TEXT else f"{t[:MAX_TEXT]} [뒤 생략: 전체 {len(t)}자]"
+                                    for t in parts), encoding="utf-8")
         return path.relative_to(ROOT).as_posix()
 
-    def add(self, market, code, name, filings, skipped):
-        self.companies.append({"시장": market, "코드": code, "회사": name, "공시": filings, "제외한_일상_공시": skipped})
+    def add(self, market, code, name, filings, skipped, unchecked=()):
+        self.companies.append({"시장": market, "코드": code, "회사": name, "공시": filings, "제외한_일상_공시": skipped,
+                               "확인_못한_목록": list(unchecked)})
 
     # ---- 국내
     def korea(self):
@@ -155,12 +185,12 @@ class Collector:
             top.setdefault(v["cik_str"], (v["ticker"], v["title"]))
 
         def body(base, accession, doc, form):
-            text = plain(sec(f"{base}/{doc}").text)
+            parts = [plain(sec(f"{base}/{doc}").text)]
             if form.startswith(("8-K", "6-K")):  # 보도자료는 첨부(EX-99)에 있음
-                for item in sec(f"{base}/index.json").json()["directory"]["item"]:
-                    if re.search(r"ex-?_?99.*\.htm$", item["name"], re.I):
-                        text += f"\n\n[첨부 {item['name']}] " + plain(sec(f"{base}/{item['name']}").text)
-            return self.save(f"US_{accession}", text)
+                for name in exhibits(sec(f"{base}/{accession}-index.htm").text):
+                    if name != doc:
+                        parts.append(f"[첨부 {name}] " + plain(sec(f"{base}/{name}").text))
+            return self.save(f"US_{accession}", *parts)
 
         def one(cik, ticker, name):
             f = sec(f"https://data.sec.gov/submissions/CIK{cik:010d}.json").json()["filings"]["recent"]
@@ -215,6 +245,7 @@ class Collector:
                 found[code].append({"날짜": day.isoformat(), "제목": f"EDINET {x['docDescription']}",
                                     "원문": f"https://disclosure2.edinet-fsa.go.jp/WZEK0040.aspx?{doc_id},,",
                                     "파일": self.guard(f"EDINET 본문 {doc_id}", edinet_body, doc_id)})
+            return True
 
         def tdnet_body(pdf):
             exe = shutil.which("pdftotext") or r"C:\Program Files\Git\mingw64\bin\pdftotext.exe"
@@ -224,7 +255,7 @@ class Collector:
                 path = Path(tmp) / "t.pdf"
                 path.write_bytes(r.content)
                 text = subprocess.run([exe, "-l", "6", "-enc", "UTF-8", str(path), "-"],
-                                      capture_output=True, check=True).stdout
+                                      capture_output=True, check=True, timeout=60).stdout
             return self.save(f"JP_{Path(pdf).stem}", re.sub(r"\s+", " ", text.decode("utf-8", "replace")))
 
         def tdnet_day(day):
@@ -233,7 +264,7 @@ class Collector:
                 if r.status_code == 404:  # 마지막 쪽 다음, 또는 공시 없는 날 (한 달 넘은 날도 404)
                     if page == 1 and (day.weekday() < 5 and (date.today() - day).days > 30):
                         raise RuntimeError("TDnet 공개 기간(약 한 달)이 지남")
-                    return
+                    return True
                 r.raise_for_status()
                 r.encoding = "utf-8"
                 for tr in re.findall(r"(?s)<tr>(.*?)</tr>", r.text):
@@ -247,12 +278,15 @@ class Collector:
                         "원문": f"https://www.release.tdnet.info/inbs/{pdf[1]}" if pdf else "",
                         "파일": self.guard(f"TDnet 본문 {c[1]}", tdnet_body, pdf[1]) if pdf else None})
                 time.sleep(0.3)
+            raise RuntimeError("TDnet 목록이 59쪽을 넘음 (뒤쪽은 못 봄)")
 
+        unchecked = []  # 목록을 끝까지 못 본 날: 그날은 어느 회사도 '공시 없음'이라고 할 수 없음
         for day in days:
-            self.guard(f"EDINET 목록 {day}", edinet_day, day)
-            self.guard(f"TDnet 목록 {day}", tdnet_day, day)
+            for source, func in (("EDINET", edinet_day), ("TDnet", tdnet_day)):
+                if not self.guard(f"{source} 목록 {day}", func, day):
+                    unchecked.append(f"{source} {day}")
         for code in top:
-            self.add("일본", code[:4], names.get(code, ""), found[code], 0)
+            self.add("일본", code[:4], names.get(code, ""), found[code], 0, unchecked)
         return files[-1].stem
 
     def run(self) -> Path:
@@ -290,26 +324,61 @@ def prompt(index: Path, start: date, end: date, mark: str = "") -> str:
 2. 실적, 배당·자사주, 대규모 투자·인수합병, 증자, 큰 공급계약, 지배구조 변화처럼 기업 가치와 관련된 공시를 고르고, 고른 공시는 반드시 '파일'을 Read로 읽어 숫자와 날짜를 확인하세요. 정정 공시는 정정 전후를 비교하세요.
 3. 표 열은 날짜, 회사(원문 링크), 한 줄 요약, 확인 수준입니다. 숫자는 원문에 있는 것만 쓰세요.
 4. 상위권 밖의 큰 건은 WebSearch로 찾아 넣을 수 있습니다. 원문이 아니면 '회사 발표로 확인' 또는 '보도로 확인'으로 표시하세요.
-5. index.json의 '오류'에 있는 회사·출처는 '공시 없음'이 아니라 '확인 못 함'으로 적으세요. '공시'가 빈 회사만 공시가 없다고 적고, '제외한_일상_공시'가 있으면 주요 공시가 없다고 적으세요.
+5. index.json의 '오류'에 있는 회사·출처는 '공시 없음'이 아니라 '확인 못 함'으로 적으세요. '확인_못한_목록'이 있는 회사는 그 출처·날짜를 '확인 못 함'으로 적고 공시가 없다고 쓰지 마세요. '확인_못한_목록'과 '공시'가 모두 빈 회사만 공시가 없다고 적고, '제외한_일상_공시'가 있으면 주요 공시가 없다고 적으세요.
 6. '일본 대형주' 다음에 '이번 주 경제 지표' 섹션을 두고, {(index.parent / "indicators.md").relative_to(ROOT).as_posix()} 의 표를 숫자·날짜·순서·링크 그대로 넣으세요. 파일이 비어 있으면 '확인 못 함'이라고 적으세요. 표 앞에는 '금리와 환율은 지난주 마지막 값과 이번 주 마지막 값, 물가는 가장 최근 두 달 값입니다. 물가 상승률은 지수에서 계산했습니다.'만 적고, 움직인 이유·전망·평가는 쓰지 마세요.
 7. 일본 시가총액 순위는 index.json의 기준일 값이라고 적으세요. 주가 방향에 대한 판단은 담지 마세요.
 
 마지막 줄에 성공하면 'CREATED <문서 링크>', 실패하면 'FAILED: <이유>'만 출력하세요."""
 
 
-def write_doc(index: Path, start: date, end: date, mark: str = "") -> bool:
+def write_doc(index: Path, start: date, end: date, mark: str = "") -> str | None:
     claude = shutil.which("claude") or str(Path.home() / ".local/bin/claude.exe")
     docs = [f"mcp__claude_ai_Claude_Docs__{t}" for t in ("guide", "read", "batch", "update", "create", "query")]
     tools = ",".join(["Read", "Grep", "WebSearch", "WebFetch", *docs])
-    r = subprocess.run([claude, "-p", "--allowedTools", tools], input=prompt(index, start, end, mark), cwd=ROOT,
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3 * 3600)
+    try:
+        r = subprocess.run([claude, "-p", "--allowedTools", tools], input=prompt(index, start, end, mark), cwd=ROOT,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3 * 3600)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log(f"문서 만들기 실패: Claude 실행 {type(e).__name__}")  # TimeoutExpired = 3시간 초과, OSError = 실행 파일 문제
+        return None
     (DATA / "logs/filings_claude.log").write_text(r.stdout + "\n--- stderr\n" + r.stderr, encoding="utf-8")
-    m = re.search(r"CREATED (https://claude\.ai/\S+)", r.stdout)
-    log(f"문서 만듦 {m[1]}" if m else f"문서 만들기 실패 (종료 코드 {r.returncode}, filings_claude.log 확인)")
-    return bool(m)
+    link = created_link(r.stdout) if r.returncode == 0 else None
+    log(f"문서 만듦 {link}" if link else f"문서 만들기 실패 (종료 코드 {r.returncode}, filings_claude.log 확인)")
+    return link
+
+
+def created_link(output: str) -> str | None:
+    """마지막 줄이 'CREATED <링크>'일 때만 링크. 중간에 링크가 나오고 FAILED로 끝나면 실패."""
+    lines = output.strip().splitlines()
+    m = re.fullmatch(r"[`*]*CREATED <?(https://claude\.ai/[\w/-]+)>?[`*.]*", lines[-1].strip()) if lines else None
+    return m[1] if m else None
+
+
+def send_mail(link: str, subject: str) -> bool:
+    """문서 링크를 Gmail로 보냄. .env의 MAIL_TO(받는 주소), SMTP_USER(보내는 Gmail), SMTP_APP_PASSWORD(앱 비밀번호)."""
+    to, user, password = (os.getenv(k, "").strip() for k in ("MAIL_TO", "SMTP_USER", "SMTP_APP_PASSWORD"))
+    if not to:
+        return True
+    if not (user and password):
+        log("메일 안 보냄: .env에 SMTP_USER, SMTP_APP_PASSWORD가 없음")
+        return False
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, user, to
+    msg.set_content(f"{subject}\n\n{link}\n\n문서를 만든 Claude 계정으로 로그인해야 열립니다.\n")
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60, context=ssl.create_default_context()) as server:
+            server.login(user, password.replace(" ", ""))
+            server.send_message(msg)
+    except (smtplib.SMTPException, OSError) as e:
+        log(f"메일 보내기 실패: {type(e).__name__}")  # 주소·비밀번호는 기록하지 않음
+        return False
+    log("메일 보냄")
+    return True
 
 
 def main(args: list[str]) -> int:
+    if "--mail" in args:
+        return 0 if send_mail(args[args.index("--mail") + 1], "대형주 주요 공시 주간 요약") else 1
     if "--start" in args:
         start = date.fromisoformat(args[args.index("--start") + 1])
     else:  # 어제까지 중 마지막 금요일로 끝나는 7일
@@ -322,7 +391,11 @@ def main(args: list[str]) -> int:
     if not any(c["공시"] for c in collector.companies):
         log("받은 공시가 하나도 없어 문서를 만들지 않음")
         return 1
-    ok = "--collect-only" in args or write_doc(index, start, end, "[시험] " if "--test" in args else "")
+    ok = "--collect-only" in args
+    if not ok:
+        mark = "[시험] " if "--test" in args else ""
+        link = write_doc(index, start, end, mark)
+        ok = bool(link) and send_mail(link, f"{mark}대형주 주요 공시 주간 요약 ({start:%m/%d}~{end:%m/%d})")
     log("===== 끝: " + ("ok" if ok else "실패"))
     return 0 if ok else 1
 
