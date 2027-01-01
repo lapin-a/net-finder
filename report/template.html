@@ -62,6 +62,11 @@ tbody tr:hover { background: var(--accent-soft); }
 .p-없음 { background: var(--line); color: var(--muted); }
 .flags { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-start; white-space: normal; min-width: 260px; max-width: 420px; }
 .flag { font-size: 0.75rem; padding: 1px 6px; border-radius: 4px; background: var(--warn-soft); color: var(--warn); }
+.flag.hold { background: var(--bad-soft); color: var(--bad); }
+.held { margin-top: 20px; }
+.held summary { cursor: pointer; font-weight: 500; }
+.held p { color: var(--muted); font-size: 0.88rem; max-width: 80ch; }
+.notice { padding: 10px 12px; border-radius: 8px; background: var(--warn-soft); color: var(--warn); }
 .empty { padding: 28px; text-align: center; color: var(--muted); }
 .vol { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: 8px; background: var(--surface); }
@@ -98,6 +103,7 @@ footer { color: var(--muted); font-size: 0.85rem; display: grid; gap: 4px; max-w
       비율이 낮을수록 순유동자산에 비해 싸게 거래되는 종목입니다.</p>
   </header>
 
+  <div class="notice" id="notice" hidden></div>
   <div class="tabs" role="tablist" id="tabs"></div>
   <div class="summary" id="summary"></div>
 
@@ -146,6 +152,17 @@ footer { color: var(--muted); font-size: 0.85rem; display: grid; gap: 4px; max-w
     </table>
   </div>
 
+  <details class="held" id="held" hidden>
+    <summary>확인 전 <span id="held-n"></span></summary>
+    <p>주식수나 주가가 틀렸을 수 있어 위 목록에서 따로 뺀 종목입니다. 비율이 실제보다 훨씬 낮게 나왔을 수 있습니다. 모두 틀렸다는 뜻은 아니고, 위 목록의 주식수도 모두 확인한 것은 아닙니다.</p>
+    <div class="table-box">
+      <table>
+        <thead><tr id="held-head"></tr></thead>
+        <tbody id="held-body"></tbody>
+      </table>
+    </div>
+  </details>
+
   <footer>
     <div id="asof"></div>
     <div>순이익 상태는 3년 전과 비교 (흑자 → 흑자 = 흑자, 적자 → 흑자 = 흑자전환 등). 금액 단위: 한국 억 원, 미국 백만 달러, 일본 억 엔.</div>
@@ -155,7 +172,8 @@ footer { color: var(--muted); font-size: 0.85rem; display: grid; gap: 4px; max-w
     <div>한국 자기주식: KRX 시가총액은 상장주식수 기준이라 회사가 가진 자기주식이 들어 있습니다. 재무 기준일의 자기주식 수(DART 주식의 총수 현황) × 주가 기준일 종가를 뺍니다
       (그 뒤 소각 등으로 상장주식수가 줄었으면 준 만큼은 빼지 않음). 빼서 2/3 안으로 들어온 종목은 확인 필요 칸에 자기주식 비중과 포함 시 비율을 적습니다.</div>
     <div>한국 확인 필요 표시: 비지배지분(빼기를 껐을 때) · 비지배지분 미확인(DART에서 못 받음) · 순유동자산이 직전 4분기(연간은 3년) 중앙값의 2배 넘게 또는 절반 미만으로 바뀜(자산 재분류·일회성 가능).</div>
-    <div>미국 확인 필요 표시: 재무가 180일 넘게 지남 · 주식수 기준일 이후 분할·병합을 반영함 (1:100 넘으면 주식수 미확인) · 우선주가 장부가로만 공시됨 · 주식 종류별로 시가총액을 계산함 · 이어 쓰던 주식수를 표지 원문 값으로 바꿈 · 시가총액 $1M 미만 · 전환우선주를 보통주로 바꾸면 비율이 2/3을 넘음 · 비율 0.01 미만(주식수·단위 오류 가능).</div>
+    <div>미국 확인 필요 표시: 재무가 180일 넘게 지남 · 주식수 기준일 이후 분할·병합을 반영함 (1:100 넘으면 주식수 미확인) · 우선주가 장부가로만 공시됨 · 주식 종류별로 시가총액을 계산함 · 이어 쓰던 주식수를 표지 원문 값으로 바꿈 · 전환우선주를 보통주로 바꾸면 비율이 2/3을 넘음.</div>
+    <div>미국 확인 전: 공시에서 다른 주식수를 찾음 · 비율 0.01 미만 · 시가총액 $1M 미만 · 병합 뒤에도 주가가 1/3 아래로 떨어짐(새 주식을 많이 찍었을 수 있음) · 최근 3개월 거래 없음.</div>
     <div>일본: 재무는 EDINET 유가증권보고서(회사별 주가 기준일 전 최신 연간, 연결이 있으면 연결), 주가는 J-Quants 일봉 (무료 플랜이라 12주 전 주가).
       시가총액 = 종가 × (상장주식수 − 자기주식). 순유동자산에서 비지배지분과 우선주 몫(1주당 순자산에서 역산)을 뺌. 재무상태표는 연간·반기보고서 중 최근 것
       (일본은 2024년 4월부터 분기보고서가 없음), 순이익은 최근 연간, 순이익 상태는 최근 연간과 3년 전 연간 비교.
@@ -167,6 +185,7 @@ footer { color: var(--muted); font-size: 0.85rem; display: grid; gap: 4px; max-w
 
 <script>
 const DATA = /*DATA*/null;
+const META = /*META*/null;
 const state = { tab: "krq", sort: "ratio", dir: 1, minvol: { KRW: 0, USD: 0, JPY: 0 } };
 // 거래대금 입력 단위: 한국 백만 원, 미국 천 달러, 일본 백만 엔
 const VOL = {
@@ -189,8 +208,10 @@ function rowsOf(d) {
     else if (r.nci > 0) x.flags.unshift(`비지배지분 ${Math.round(r.nci / 1e8).toLocaleString("ko-KR")}억 안 뺌 → 빼면 ${r.ratioAdj == null ? "순유동자산 음수" : "비율 " + r.ratioAdj.toFixed(2)}`);
     return x;
   }).filter(x => !on || !("nci" in x) || x.nci == null || (x.ratio != null && x.ratio <= 2 / 3));
-  return rows.sort((a, b) => (a.ratio ?? 1e9) - (b.ratio ?? 1e9)).map((r, i) => ({ ...r, rank: i + 1 }));
+  let n = 0;
+  return rows.sort((a, b) => (a.ratio ?? 1e9) - (b.ratio ?? 1e9)).map(r => ({ ...r, rank: isHeld(r) ? null : ++n }));
 }
+const isHeld = r => !!(r.hold && r.hold.length);  // 확인 전: 본 목록·개수·중앙값에서 빼고 아래 칸에 따로
 if (location.hash && DATA[location.hash.slice(1)]) state.tab = location.hash.slice(1);
 
 const cols = [
@@ -246,7 +267,7 @@ function setMinVol(v) {
 
 function renderTabs() {
   $("tabs").innerHTML = Object.entries(DATA).map(([k, d]) =>
-    `<button class="tab" role="tab" id="tab-${k}" aria-selected="${k === state.tab}" data-k="${k}">${esc(d.label)} <b>${rowsOf(d).length}</b></button>`).join("");
+    `<button class="tab" role="tab" id="tab-${k}" aria-selected="${k === state.tab}" data-k="${k}">${esc(d.label)} <b>${rowsOf(d).filter(r => !isHeld(r)).length}</b></button>`).join("");
   $("tabs").querySelectorAll(".tab").forEach(b => b.onclick = () => {
     state.tab = b.dataset.k; try { localStorage.setItem("nn-tab", state.tab); } catch (e) {}
     renderTabs(); renderVol(); render();
@@ -271,7 +292,7 @@ function render() {
 
   const q = $("q").value.trim().toLowerCase(), st = $("status").value, noflag = $("noflag").checked;
   $("minority-box").hidden = !d.rows.some(r => "nci" in r);
-  const all = rowsOf(d);
+  const every = rowsOf(d), all = every.filter(r => !isHeld(r)), held = every.filter(isHeld);
   const minVol = (state.minvol[cur] || 0) * VOL[cur].scale;
   const volOk = all.filter(r => (r.vol || 0) >= minVol).length;
   const shown = new Set([...document.querySelectorAll("#kinds input:checked")].map(i => i.dataset.kind));
@@ -282,18 +303,20 @@ function render() {
   const regions = new Set([...document.querySelectorAll("#regions input:checked")].map(i => i.dataset.region));
   $("n-us").textContent = all.filter(r => !r.foreign).length;
   $("n-foreign").textContent = all.filter(r => r.foreign).length;
-  let rows = all.filter(r => (!q || r.name.toLowerCase().includes(q) || r.code.toLowerCase().includes(q))
-    && (!st || r.status === st) && (!noflag || !r.flags.length) && (r.vol || 0) >= minVol && shown.has(r.kind || "")
-    && (!hasForeign || regions.has(r.foreign ? "foreign" : "us")));
+  const match = r => (!q || r.name.toLowerCase().includes(q) || r.code.toLowerCase().includes(q))
+    && (!st || r.status === st) && (r.vol || 0) >= minVol && shown.has(r.kind || "")
+    && (!hasForeign || regions.has(r.foreign ? "foreign" : "us"));
+  const rows = all.filter(r => match(r) && (!noflag || !r.flags.length)), heldRows = held.filter(match);
   $("vol-hint").textContent = minVol
     ? `하루 ${state.minvol[cur].toLocaleString("ko-KR")} ${VOL[cur].unit} 이상: ${volOk} / ${all.length}종목 (최근 3개월 평균)`
     : `최근 3개월 하루 평균 거래대금 기준. 버튼을 누르거나 금액을 직접 입력하세요.`;
   const k = state.sort;
-  rows.sort((a, b) => {
+  const order = (a, b) => {
     const x = a[k], y = b[k];
     if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
     return (typeof x === "string" ? x.localeCompare(y, "ko") : x - y) * state.dir;
-  });
+  };
+  rows.sort(order); heldRows.sort(order);
 
   const counts = {}; all.forEach(r => counts[r.status || "없음"] = (counts[r.status || "없음"] || 0) + 1);
   const flagged = all.filter(r => r.flags.length).length;
@@ -303,14 +326,15 @@ function render() {
     `적자전환·적자지속 <strong>${(counts["적자전환"] || 0) + (counts["적자지속"] || 0)}</strong>`,
     ...(counts["없음"] ? [`순이익 비교 불가 <strong>${counts["없음"]}</strong>`] : []),
     ...(flagged ? [`확인 필요 <strong>${flagged}</strong>`] : []),
+    ...(held.length ? [`확인 전(아래 따로) <strong>${held.length}</strong>`] : []),
     ...(all.some(r => r.foreign) ? [`해외 기업 <strong>${all.filter(r => r.foreign).length}</strong>`] : []),
     `중앙값 비율 <strong>${median(all.map(r => r.ratio)).toFixed(2)}</strong>`,
   ].map(s => `<span>${s}</span>`).join("");
   $("asof").textContent = `${d.label}: ${d.asof}`;
 
   const max = 2 / 3;
-  $("body").innerHTML = rows.length ? rows.map(r => `<tr>
-    <td class="rank">${r.rank}</td>
+  const tr = r => `<tr>
+    <td class="rank">${r.rank ?? ""}</td>
     <td class="l name">${esc(r.name)}<span class="code">${esc(r.code)}</span>${r.kind ? `<span class="kind">${esc(r.kind)}</span>` : ""}${r.foreign ? `<span class="kind foreign">${esc(r.foreign)}</span>` : ""}</td>
     <td><div class="ratio"><span class="num">${r.ratio == null ? "–" : r.ratio < 0.001 ? "&lt;0.001" : r.ratio.toFixed(3)}</span><span class="bar" title="2/3 기준 대비"><i style="width:${Math.min(100, (r.ratio ?? 0) / max * 100)}%"></i></span></div></td>
     <td>${price(r.price, cur)}</td>
@@ -320,8 +344,15 @@ function render() {
     <td>${money(r.ni, cur)}</td>
     <td>${volume(r.vol, cur)}</td>
     <td class="l"><span class="pill p-${esc(r.status || "없음")}">${esc(r.status || "비교 불가")}</span></td>
-    <td class="l"><div class="flags">${r.flags.map(f => `<span class="flag">${esc(f)}</span>`).join("")}</div></td>
-  </tr>`).join("") : `<tr><td colspan="${cols.length}" class="empty">조건에 맞는 종목이 없습니다. 검색어나 필터를 바꿔 보세요.</td></tr>`;
+    <td class="l"><div class="flags">${isHeld(r) ? r.hold.map(f => `<span class="flag hold">${esc(f)}</span>`).join("") + `<span class="flag">계산에 쓴 주식수 ${Math.round(r.shares).toLocaleString("ko-KR")}주 (${esc(r.sharesAsof)} 기준)</span>` : ""}${r.flags.map(f => `<span class="flag">${esc(f)}</span>`).join("")}</div></td>
+  </tr>`;
+  const none = `<tr><td colspan="${cols.length}" class="empty">조건에 맞는 종목이 없습니다. 검색어나 필터를 바꿔 보세요.</td></tr>`;
+  $("body").innerHTML = rows.map(tr).join("") || none;
+  $("held").hidden = !held.length;
+  $("held-n").textContent = `${held.length}종목${heldRows.length < held.length ? ` (조건에 맞는 ${heldRows.length})` : ""}`;
+  $("held-head").innerHTML = cols.map(c => `<th class="${c.cls}">${esc(c.key === "flags" ? "따로 뺀 이유" : c.label)}</th>`).join("");
+  $("held-body").innerHTML = heldRows.map(tr).join("") || none;
+  if (q && heldRows.length) $("held").open = true;  // 검색한 종목이 확인 전에 있으면 펼침
 }
 function median(a) { const s = a.filter(x => x != null).sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 0; }
 
@@ -345,5 +376,7 @@ document.querySelectorAll("#kinds input").forEach(i => {
     render();
   });
 });
+$("notice").hidden = !(META && META.notes.length);
+$("notice").textContent = META ? META.notes.join(" ") : "";
 renderTabs(); renderVol(); render();
 </script>

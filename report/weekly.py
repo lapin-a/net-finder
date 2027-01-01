@@ -7,7 +7,7 @@
 윈도우 작업 스케줄러 'net-finder-weekly'가 매주 일요일 01:00에 `report/weekly.cmd --no-publish`로 실행. 로그 data/logs/weekly.log,
 단계별 출력은 data/logs/weekly_<단계>.log.
 올리기: 예약 작업이 띄운 claude -p에는 claude-artifacts 커넥터가 없어(이 PC CLI엔 Claude Docs만) 실패함 →
-일요일 10:00에 Claude Code 세션 예약 작업이 weekly.log에서 그날 '페이지 ok'를 확인하고 올림. CLI에 커넥터를 연결하면 --no-publish를 빼면 됨.
+일요일 10:00에 Claude Code 세션 예약 작업이 report/publish_check.py가 통과할 때만 올림. CLI에 커넥터를 연결하면 --no-publish를 빼면 됨.
 
 데이터 갱신 순서 (README의 일괄 분석 순서):
   한국  analyze-dart-batch 2015~올해 + 연간·분기 자사주매입 (캐시로 이어 받음, DART 일일 한도에 걸리면 받은 데까지)
@@ -18,7 +18,9 @@
   일본  analyze-edinet-batch 최근 35일 (연간·반기)
         collect-jquants (J-Quants 일봉·결산단신 재무정보를 플랜 기간에서 없는 날만 받아 data/cache/jquants에 쌓음)
 시작 전에 data/analysis를 data/backup_weekly로 복사하고, 데이터 단계가 하나라도 실패하면 거기서 멈추고 백업으로 되돌린 뒤
-(예전 재무 + 새 주가로) 페이지를 만들어 올린다. 끝에 checks.py 결과를 로그에 남긴다 (실패해도 올리기는 함).
+(예전 재무 + 새 주가로) 페이지를 만들어 올린다. 페이지에도 그렇게 적는다.
+올리기 전에 report/publish_check.py(핵심 검사 5개)를 돌려 하나라도 실패하면 올리지 않는다. 일요일 10:00 예약도 올리기 직전에 같은 검사를 다시 한다.
+checks.py(회귀 검사) 결과는 로그에 남기기만 한다 (실패해도 올리기는 함).
 """
 import os
 import shutil
@@ -125,14 +127,18 @@ def main(args: list[str]) -> int:
     LOGS.mkdir(parents=True, exist_ok=True)
     log("===== 주간 갱신 시작")
     data_ok = True if "--no-data" in args else refresh_data()
-    page_ok, _ = run("build_page", py("report/build_page.py"), timeout=3 * 3600)
+    page_ok, _ = run("build_page", py("report/build_page.py", *([] if data_ok else ["--data-failed"])), timeout=3 * 3600)
+    gate_ok = False
     if page_ok:
+        gate_ok, _ = run("publish_check", py("report/publish_check.py", "--in-run"), timeout=1800)
+        if not gate_ok:
+            log("게시 검사 실패 (weekly_publish_check.log) → 올리지 않음")
         checks_ok, _ = run("checks", py("checks.py"), timeout=1800)
         if not checks_ok:
-            log("checks.py 실패 항목 있음 (weekly_checks.log). 올리기는 진행")
-    published = page_ok and ("--no-publish" in args or publish())
+            log("checks.py 실패 항목 있음 (weekly_checks.log). 올리기는 이것 때문에 막지 않음")
+    published = gate_ok and ("--no-publish" in args or publish())
     log(f"===== 끝: 데이터 {'ok' if data_ok else '실패(되돌림)'} / 페이지 {'ok' if page_ok else '실패'} / "
-        f"올리기 {'건너뜀' if '--no-publish' in args else 'ok' if published else '실패'}")
+        f"게시 검사 {'ok' if gate_ok else '실패'} / 올리기 {'막음' if not gate_ok else '건너뜀' if '--no-publish' in args else 'ok' if published else '실패'}")
     return 0 if data_ok and page_ok and published else 1
 
 

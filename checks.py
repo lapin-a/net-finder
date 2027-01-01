@@ -9,40 +9,22 @@ API 호출 없이 data/analysis의 결과 파일만 읽는다. 실패가 하나�
 - 목록 페이지: 탭별 종목 수가 원본 CSV와 같은지, manual_notes.csv 열 수
 """
 import csv
-import json
-import re
 import statistics
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "report"))
+from publish_check import KR_PAGE, RATIO_ONLY, close, formula_errors, load, num, page_part, source_of  # noqa: E402
 A = ROOT / "data/analysis"
 US_MONTH = "2026-09"  # 아래 확인한 종목 값의 기준 월
-RATIO_ONLY = "_no-buyback_no-profit"
-KR_PAGE = RATIO_ONLY + "_treasury"  # 한국 목록 페이지는 자기주식 뺀 시가총액
 failures = []
-
-
-def load(path):
-    with open(path, encoding="utf-8-sig") as f:
-        return list(csv.DictReader(f))
-
-
-def num(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def check(name, ok, detail=""):
     print(f"{'ok  ' if ok else 'FAIL'} {name}{'' if ok else f' — {detail}'}")
     if not ok:
         failures.append(name)
-
-
-def close(a, b, rel=0.005, abs_=0.0015):
-    return a is not None and b is not None and abs(a - b) <= max(abs_, rel * abs(b))
 
 
 def latest(pattern):
@@ -53,23 +35,15 @@ def latest(pattern):
 # ---------------------------------------------------------------- 계산식
 
 def formula(path):
-    bad = []
-    for r in load(path):
-        ca, tl, ncav = num(r["유동자산"]), num(r["총부채"]), num(r["순유동자산"])
-        senior = (num(r.get("우선주")) or 0) + max(num(r.get("비지배지분")) or 0, 0)
-        if not close(ca - tl - senior, ncav, rel=1e-6, abs_=1):
-            bad.append(f"{r.get('티커') or r['종목코드']} 순유동자산")
-        elif not close(num(r["시가총액"]) / ncav, num(r["시총÷순유동자산"])):
-            bad.append(f"{r.get('티커') or r['종목코드']} 비율")
-        elif num(r["시총÷순유동자산"]) > 2 / 3 + 0.001:
-            bad.append(f"{r.get('티커') or r['종목코드']} 2/3 초과")
+    bad = formula_errors(path)
     check(f"계산식 {path.name}", not bad, ", ".join(bad[:5]))
 
 
+us_new = latest(f"edgar/screen_20??-??{RATIO_ONLY}.csv")  # 지금 페이지가 쓰는 최신 월 (us_path는 확인한 종목 값의 기준 월)
 us_path = A / f"edgar/screen_{US_MONTH}{RATIO_ONLY}.csv"
 kr_paths = [p for p in (latest(f"dart/screen_20??Q?_*{KR_PAGE}.csv"), latest(f"dart/screen_20??_*{KR_PAGE}.csv")) if p]
 jp_paths = [p for p in [latest("edinet/screen_20??-??-??.csv")] if p]  # 일본 (비지배지분은 순유동자산에서 뺌)
-for p in [us_path, *kr_paths, *jp_paths]:
+for p in [us_path, *([us_new] if us_new and us_new != us_path else []), *kr_paths, *jp_paths]:
     if p.exists():
         formula(p)
     else:
@@ -227,16 +201,9 @@ check("본문 표 保有自己株式数: 그냥·전각·'－'·각주 번호 �
 
 page = A / "netnet_candidates.html"
 if page.exists():
-    line = next(l for l in page.read_text(encoding="utf-8").splitlines() if l.startswith("const DATA = "))
-    data = json.loads(line[len("const DATA = "):].rstrip(";"))
+    data = page_part("DATA")
     for key, tab in data.items():
-        if tab["cur"] == "KRW":  # asof: '재무 2026Q2 · 주가 2026-10-08' → screen_2026Q2_20261008_…
-            m = re.match(r"재무 (\w+?)년? · 주가 (\d{4})-(\d\d)-(\d\d)", tab["asof"])
-            src = A / f"dart/screen_{m[1]}_{m[2]}{m[3]}{m[4]}{KR_PAGE}.csv"
-        elif tab["cur"] == "JPY":  # asof: '재무 회사별 최신 연간·반기 · 주가 2026-08-10' → edinet/screen_2026-08-10.csv
-            src = A / f"edinet/screen_{re.search(r'\d{4}-\d\d-\d\d', tab['asof'])[0]}.csv"
-        else:
-            src = A / f"edgar/screen_{re.search(r'\d{4}-\d\d', tab['asof'])[0]}{RATIO_ONLY}.csv"
+        src = source_of(tab)
         if tab["cur"] == "KRW":  # 비지배지분 뺀 비율 = 시가총액 ÷ (순유동자산 − 비지배지분)
             bad = [r["name"] for r in tab["rows"] if r.get("nci") is not None and r["ratioAdj"] is not None
                    and not close(r["mcap"] / (r["ncav"] - r["nci"]), r["ratioAdj"])]

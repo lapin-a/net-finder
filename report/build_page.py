@@ -1,11 +1,12 @@
 """넷넷 스크리너 결과 CSV → 한 페이지 HTML (data/analysis/netnet_candidates.html).
 
-    python report/build_page.py
+    python report/build_page.py [--data-failed]   # --data-failed: 데이터 갱신에 실패해 되돌린 자료라고 페이지에 적음
 
 한국: 최신 분기·최신 연도 재무에 최근 거래일(어제 이전) 주가로 screen-dart를 비율 조건만으로 돌린다 (KRX 캐시).
   시가총액은 자기주식을 뺀 값 (--treasury, DART 주식의 총수 현황 전체 종목 호출, 캐시).
 미국: 주가 파일의 최신 월 screen-edgar 결과(--no-profit --no-buyback 파일)를 읽는다. 없으면 먼저 그 명령을 실행하라고 알린다.
 일본: J-Quants로 받을 수 있는 최신 거래일(Free는 12주 전) 주가로 screen-edinet을 돌린다 (회사별 최신 연간·반기 재무상태표).
+미국에서 주식수·주가가 의심되는 종목은 지우지 않고 '확인 전' 칸으로 따로 보여 준다 (report/hold.py, manual_hold.csv).
 결과를 report/template.html에 넣는다.
 거래대금: 주가 기준일까지 최근 3개월 하루 평균 (한국 KRX 일별 거래대금, 미국 Alpaca 월봉 VWAP × 거래량 ÷ 거래일,
 일본 J-Quants 일봉 거래대금).
@@ -25,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 from dotenv import load_dotenv  # noqa: E402
 
 from collectors import JQuantsClient, KrxClient  # noqa: E402
+from hold import us_hold  # noqa: E402  (같은 폴더)
 from main import kr_minority, screen_dart, screen_edinet, screen_tag, us_kinds  # noqa: E402
 
 load_dotenv(ROOT / ".env")
@@ -146,8 +148,13 @@ def _kr_rows(rows, volume, history, period):
     } for r in rows]
 
 
-def us(rows, volume):
+def us(rows, volume, month):
     kinds = us_kinds(rows)
+    tickers, prices = {r["티커"] for r in rows}, {}
+    for p in load(A / "edgar/주가_월별.csv"):
+        if p["티커"] in tickers:
+            prices.setdefault(p["티커"], {})[p["월"]] = p
+    manual = {m["티커"]: m for m in load(ROOT / "manual_hold.csv")}
     out = []
     for r in rows:
         flags = []
@@ -170,8 +177,6 @@ def us(rows, volume):
         if diluted is not None and diluted > 2 / 3:
             flags.append(f"전환우선주 전환 시 비율 {diluted:.2f}")
         mcap = num(r["시가총액"])
-        if mcap is not None and mcap < 1e6:
-            flags.append("시가총액 $1M 미만")
         if (r.get("발행주식수_출처") or "").find("분기 전") >= 0:
             flags.append("주식수 " + r["발행주식수_출처"].split(", ")[1])
         foreign = ""
@@ -188,15 +193,14 @@ def us(rows, volume):
             flags.append(NOTES[r["티커"]])
         if r.get("단위_의심"):
             flags.append(f"단위 오류 의심 ({r['단위_의심']})")
-        ratio = num(r["시총÷순유동자산"])
-        if ratio is not None and ratio < 0.01:
-            flags.append("비율 0.01 미만: 주식수·단위 확인")
         out.append({
             "code": r["티커"], "name": r["회사명"],
             "ratio": num(r["시총÷순유동자산"]), "price": num(r["종가"]),
             "ncavps": num(r["주당순유동자산"]), "mcap": mcap, "ncav": num(r["순유동자산"]),
             "ni": num(r["순이익"]), "status": r.get("순이익상태_3년", ""), "flags": flags,
             "vol": round(volume.get(r["티커"], 0)), "kind": kinds.get(r["CIK"], ""), "foreign": foreign,
+            "hold": us_hold(r, month, prices.get(r["티커"], {}), manual),
+            "shares": num(r["발행주식수"]), "sharesAsof": r["발행주식수_기준일"] or r["종료일"],
         })
     return out
 
@@ -267,8 +271,9 @@ data = {
             "niLabel": f"순이익({kr_y})", "rows": kr(load(kr_y_path), kr_volume_now, kr_history("연간"), kr_y)},
     "us": {"label": f"미국 {us_month[:4]}년 {int(us_month[5:])}월", "cur": "USD",
            "asof": f"주가 {us_month} 말 · 회사별 최신 분기 재무 (해외 기업은 최신 20-F·40-F·6-K)",
-           "niLabel": "순이익(최근 4분기)", "rows": us(load(us_path), us_volume(us_month))},
+           "niLabel": "순이익(최근 4분기)", "rows": us(load(us_path), us_volume(us_month), us_month)},
 }
+notes = ["이번 주 데이터 갱신에 실패해 지난 재무 자료로 만든 목록입니다."] if "--data-failed" in sys.argv[1:] else []
 try:  # 일본은 어떤 오류든(J-Quants 키 없음·API 오류·CSV 열 누락 등) 건너뛰고 한국·미국 탭만 만든다
     jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=ROOT / "data/cache/jquants")
     jp_path = screen_edinet(["--price-date", date.today().isoformat()])  # 무료 플랜은 받을 수 있는 최신 거래일로 당겨짐
@@ -278,8 +283,11 @@ try:  # 일본은 어떤 오류든(J-Quants 키 없음·API 오류·CSV 열 누�
                   "niLabel": "순이익(최근 연간)", "rows": jp(load(jp_path), jp_volume(jq, jp_day), jp_sectors, jp_day)}
 except Exception as e:  # noqa: BLE001 — 원인은 아래 traceback으로 남김
     traceback.print_exc()
+    notes.append("이번 주에는 일본 목록을 만들지 못했습니다.")
     print(f"일본 탭 건너뜀: {type(e).__name__}: {str(e)[:150]}", flush=True)
 tpl = (ROOT / "report/template.html").read_text(encoding="utf-8")
 out = A / "netnet_candidates.html"
-out.write_text(tpl.replace("/*DATA*/null", json.dumps(data, ensure_ascii=False)), encoding="utf-8")
+out.write_text(tpl.replace("/*DATA*/null", json.dumps(data, ensure_ascii=False))
+               .replace("/*META*/null", json.dumps({"notes": notes}, ensure_ascii=False)), encoding="utf-8")
+print(f"미국 확인 전 {sum(bool(r['hold']) for r in data['us']['rows'])}종목", flush=True)
 print(out, {k: len(v["rows"]) for k, v in data.items()})
