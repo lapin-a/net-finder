@@ -1,7 +1,9 @@
 """주주 오너이익에 쓰는 연간 현금흐름 자료 모으기: 감가상각비, 주식보상비용, 자본지출, 배당 (+ 같은 표의 순이익·영업현금흐름·자사주 취득).
 
     python cashflow.py jp        # 일본: 받아 둔 유가증권보고서(data/cache/edinet/docs)에서 → data/analysis/edinet/현금흐름_연간.csv
-    python cashflow.py us        # 미국·해외: SEC companyfacts → data/analysis/edgar/현금흐름_연간.csv
+    python cashflow.py us        # 미국·해외: SEC companyfacts → data/analysis/edgar/현금흐름_연간_비운버전.csv, 현금흐름_연간_합계버전.csv
+                                 # 둘은 감가상각비의 무형자산 상각이 합계에 들었는지 모르는 해만 다름: 비운버전은 빈칸(오너이익 계산에 씀),
+                                 # 합계버전은 공시 합계를 그대로 넣고 출처 끝에 '(주의: …)'를 붙임
     python cashflow.py kr        # 한국: DART 재무제표 + 사업보고서 주석 → data/analysis/dart/현금흐름_연간.csv
                                  # 하루 한도 때문에 KR_BUDGET건까지만 받고 멈춤. 다음 날 다시 실행하면 이어서 받음
     python cashflow.py kr --no-fetch   # 받아 둔 것으로 표만 다시 만듦 (us도 됨)
@@ -371,11 +373,11 @@ def us_depreciation(ends: dict, end: str, row: dict) -> None:
 US_SHORT = "가 무형자산 상각보다 작음"
 
 
-def us_same_basis(rows: list[dict], entries: dict) -> None:
+def us_same_basis(rows: list[dict], entries: dict, keep_total: bool = False) -> None:
     """합계가 무형자산 상각보다 작아 비운 해의 옆 해 처리. 무형자산 상각이 빠진 합계가 옆 해에 그대로 남지 않게 한다.
 
     같은 합계 항목에서 두 해 이상 확인됐을 때만 본다 (한 해뿐이면 그해만의 일일 수 있음). 이어진 옆 해도 같은 합계 항목이고
-    무형자산 상각이 따로 적혀 있거나 크기가 확인된 해들의 1.5배 범위를 벗어났으면, 상각이 들었는지 알 수 없어 비운다.
+    무형자산 상각이 따로 적혀 있거나 크기가 확인된 해들의 1.5배 범위를 벗어났으면, 상각이 들었는지 알 수 없어 비운다 (keep_total이면 공시 합계를 두고 출처에 표시만 함).
     한 해 사이 1.5배 넘게 뛰었거나 합계가 유형 + 무형과 맞는 해는 적는 기준이 바뀐 것으로 보고 거기서 멈춘다."""
     groups = {}
     for i, r in enumerate(rows):
@@ -404,11 +406,14 @@ def us_same_basis(rows: list[dict], entries: dict) -> None:
                         unsure.add(i)
                     i += step
         for i in unsure:
+            if keep_total:
+                rows[i]["감가상각비_출처"] = f"{total} (주의: 무형자산 상각이 빠진 합계일 수 있음)"
+                continue
             del rows[i]["감가상각비"]
             rows[i]["감가상각비_출처"] = f"비움: {total}에 무형자산 상각이 들었는지 모름"
 
 
-def us_rows(entries: dict) -> list[dict]:
+def us_rows(entries: dict, keep_total: bool = False) -> list[dict]:
     """us_entries 한 회사 → 회계연도마다 한 행."""
     rows, years = {}, Counter()
     for key, ends in entries.items():
@@ -442,7 +447,7 @@ def us_rows(entries: dict) -> list[dict]:
             if end not in rows or score(row) > score(rows[end]):
                 rows[end] = row
     out = [rows[k] for k in sorted(rows)]
-    us_same_basis(out, entries)
+    us_same_basis(out, entries, keep_total)
     return out
 
 
@@ -453,8 +458,9 @@ def us(fetch: bool = True, workers: int = 6) -> None:
     if not fetch:
         with gzip.open(US_CACHE, "rt", encoding="utf-8") as f:
             kept = json.load(f)
-        save(DATA / "analysis/edgar/현금흐름_연간.csv", ["CIK", "티커", "회사명"],
-             [{**c["head"], **r} for c in kept for r in us_rows(c["entries"])])
+        for version, keep_total in (("비운버전", False), ("합계버전", True)):
+            save(DATA / f"analysis/edgar/현금흐름_연간_{version}.csv", ["CIK", "티커", "회사명"],
+                 [{**c["head"], **r} for c in kept for r in us_rows(c["entries"], keep_total)])
         return
     from collectors import EdgarClient
     edgar = EdgarClient(os.environ["EDGAR_USER_AGENT"])

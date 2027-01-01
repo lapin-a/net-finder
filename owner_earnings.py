@@ -165,12 +165,12 @@ def main(tickers: list[str]) -> None:
     load_dotenv(Path(__file__).resolve().parent / ".env")
     chosen = tickers or TICKERS
     table = {t: [] for t in chosen}
-    with open(FOLDER / "현금흐름_연간.csv", encoding="utf-8-sig") as f:
+    with open(FOLDER / "현금흐름_연간_비운버전.csv", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
             if r["티커"] in table:
                 table[r["티커"]].append(r)
     for t in [t for t in chosen if not table[t]]:
-        print(f"{t}: 현금흐름_연간.csv에 없음")
+        print(f"{t}: 현금흐름_연간_비운버전.csv에 없음")
     chosen = [t for t in chosen if table[t]]
     if not chosen:
         sys.exit("계산할 회사가 없음 (결과 파일은 그대로 둠)")
