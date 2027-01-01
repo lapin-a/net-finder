@@ -200,6 +200,11 @@ pref_market = {"JSPR": {"close": 10.0, "shares": 1109133.0, "mktcap": 11091330.0
 main._apply_preferred(None, pref_rows, pref_market, ["JSPR"], {}, "2026-11", date(2026, 11, 30))
 check("우선주: 보통주와 같은 순위면 금액을 안 빼고 주식수에 더함 (JSPR)",
       (pref_market["JSPR"]["shares"], pref_rows["JSPR"]["우선주"]), (1109133.0 + 19397442, "0"))
+real_xbrl = main._xbrl_preferred
+main._xbrl_preferred = lambda *a: {"amount": 4, "unit": "USD", "shares": 420}
+unknown = main._apply_preferred(None, {"KPRX": {"CIK": "0", "종료일": "1999-09-30", "우선주": "4"}}, {}, ["KPRX"], {}, "2026-11", date(2026, 11, 30))
+main._xbrl_preferred = real_xbrl
+check("우선주: 액면가만 있으면 '확인 전' (KPRX)", unknown, {"KPRX": "확인 전: 우선주 420주의 먼저 받는 금액 미확인"})
 
 # ---------------------------------------------------------------- 한국 재무: 통화, 단위, 결산월, 자기주식
 

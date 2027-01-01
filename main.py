@@ -1510,7 +1510,7 @@ def _apply_preferred(edgar: EdgarClient, latest: dict, market: dict, tickers: li
     1. manual_preferred.csv: 공시 본문으로 권리를 확인한 종목 (재무 종료일이 같을 때만).
        우선주 = 보통주보다 먼저 받는 금액. 보통주환산 = 청산 때 보통주와 똑같이 나눠 받는 우선주라서 금액을 빼지 않고
        보통주로 바꾼 주식수를 더함 (JSPR, INVE, OGEN). 확인전 = 금액을 모르는 이유 → 페이지의 '확인 전' 칸
-    2. 나머지: XBRL 종류별 금액이 지금 값보다 크면 그 값. 액면가만 있으면 '우선주 금액 미확인' 메모
+    2. 나머지: XBRL 종류별 금액이 지금 값보다 크면 그 값. 액면가만 있는 종류가 있으면 금액 미확인 → '확인 전' 칸
     """
     num = analysis._num
     path = DATA_DIR.parent / "manual_preferred.csv"
@@ -1537,7 +1537,7 @@ def _apply_preferred(edgar: EdgarClient, latest: dict, market: dict, tickers: li
             if amount > (num(r.get("우선주")) or 0) * 1.01:
                 r["우선주"], r["우선주_출처"] = str(round(amount)), "공시 XBRL 종류별"
             if f["shares"]:
-                notes[t] = f"우선주 {f['shares']:,.0f}주: 먼저 받는 금액 미확인"
+                notes[t] = f"확인 전: 우선주 {f['shares']:,.0f}주의 먼저 받는 금액 미확인"
     return notes
 
 

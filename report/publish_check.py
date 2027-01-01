@@ -142,7 +142,7 @@ def hold_errors(data: dict, manual_path: Path = ROOT / "manual_hold.csv") -> lis
         fell = merged and close_at.get(month) and close_at.get(base[:7]) and close_at[month] * 3 < close_at[base[:7]]
         frozen = hist and all(not v for _, _, v in hist[-3:])
         if num(r["시총÷순유동자산"]) < 0.01 or num(r["시가총액"]) < 1_000_000 or fell or frozen or known.get(t, "") > base \
-                or (t, r["종료일"]) in unsure:
+                or (t, r["종료일"]) in unsure or "금액 미확인" in r["우선주_메모"]:
             want.add(t)
     got = {r["code"] for r in data["us"]["rows"] if r.get("hold")}
     return [f"{t} {'표시 빠짐' if t in want else '잘못 표시'}" for t in sorted(want ^ got)]
