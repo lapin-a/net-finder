@@ -8,7 +8,7 @@
 
 빈칸 = 그 항목을 찾지 못함 (0과 다름. 0은 회사가 0이나 '－'로 적은 것). 지출은 양수. 금액은 보고 통화 그대로 ('통화' 열).
 '…_출처' 열에 값을 읽은 항목 이름을 남긴다. 자본지출은 유형자산 취득이고 무형자산 취득은 따로 (한 줄로 묶어 적은 회사는 자본지출에 합쳐 있음).
-출처가 '추정…'이면 공시에 합계가 없어 두 항목을 더한 값, '비움…'이면 일부만 잡혀 일부러 비운 칸.
+출처가 'A + B'면 공시에 적힌 두 항목을 더한 값, '비움…'이면 일부만 잡혔거나 그럴 수 있어 일부러 비운 칸.
 """
 import csv
 import gzip
@@ -350,7 +350,8 @@ def us_depreciation(ends: dict, end: str, row: dict) -> None:
         row["감가상각비"], row["감가상각비_출처"] = dep + amort, " + ".join(US_SPLIT)
         return
     if source in US_TOTALS and not dep and 0 < now < 0.95 * amort <= 100 * now:  # 무형자산 상각보다 작은 합계 = 그 몫이 빠짐 (100배 넘으면 단위 오류)
-        row["감가상각비"], row["감가상각비_출처"] = now + amort, f"{US_ADDED}{source} + {US_SPLIT[1]}"
+        del row["감가상각비"]
+        row["감가상각비_출처"] = f"비움: {source}{US_SHORT}"
         return
     if parts > 1.2 * now and "감가상각비" in row:
         del row["감가상각비"]
@@ -367,32 +368,28 @@ def us_depreciation(ends: dict, end: str, row: dict) -> None:
         row["감가상각비_출처"] = f"비움: {source}만 있음"
 
 
-US_ADDED = "추정(합계에 빠진 무형자산 상각을 더함): "
+US_SHORT = "가 무형자산 상각보다 작음"
 
 
 def us_same_basis(rows: list[dict], entries: dict) -> None:
-    """무형자산 상각을 더한 해의 뒤처리. 해마다 기준이 달라지지 않게 한다.
+    """합계가 무형자산 상각보다 작아 비운 해의 옆 해 처리. 무형자산 상각이 빠진 합계가 옆 해에 그대로 남지 않게 한다.
 
-    같은 합계 항목에서 두 해 이상 확인됐을 때만 그 값을 쓰고, 한 해뿐이면 그해만의 일일 수 있어 비운다.
-    이어진 옆 해도 같은 합계 항목이고 크기가 확인된 해들과 비슷하면(1.5배 안) 똑같이 더한다. 조금씩 달라져 그 범위를 벗어난 해는
-    합계에 무형자산 상각이 들었는지 알 수 없어 비운다. 한 해 사이 1.5배 넘게 뛰었거나 합계가 유형 + 무형과 맞는 해는 적는 기준이
-    바뀐 것으로 보고 거기서 멈춘다."""
+    같은 합계 항목에서 두 해 이상 확인됐을 때만 본다 (한 해뿐이면 그해만의 일일 수 있음). 이어진 옆 해도 같은 합계 항목이고
+    무형자산 상각이 따로 적혀 있거나 크기가 확인된 해들의 1.5배 범위를 벗어났으면, 상각이 들었는지 알 수 없어 비운다.
+    한 해 사이 1.5배 넘게 뛰었거나 합계가 유형 + 무형과 맞는 해는 적는 기준이 바뀐 것으로 보고 거기서 멈춘다."""
     groups = {}
     for i, r in enumerate(rows):
         source = r.get("감가상각비_출처", "")
-        if source.startswith(US_ADDED):
-            groups.setdefault((r["통화"], source[len(US_ADDED):].split(" + ")[0]), []).append(i)
+        if source.endswith(US_SHORT):
+            groups.setdefault((r["통화"], source[len("비움: "):-len(US_SHORT)]), []).append(i)
     days = [date.fromisoformat(r["결산일"]) for r in rows]
     for (unit, total), proven in groups.items():
         ends = entries[f"us-gaap|{unit}"]
         value = lambda i, tag: abs(ends.get(rows[i]["결산일"], {}).get(tag, [0])[0])  # noqa: E731
         if (days[proven[-1]] - days[proven[0]]).days < 350:  # 한 해뿐 (결산일을 바꿔 기간이 겹치는 두 행도 한 해로 봄)
-            for i in proven:
-                del rows[i]["감가상각비"]
-                rows[i]["감가상각비_출처"] = f"비움: {total}가 세부 항목보다 작음"
             continue
         low, high = min(value(i, total) for i in proven) / 1.5, max(value(i, total) for i in proven) * 1.5
-        add, unsure = set(), set()  # 모든 방향을 다 본 뒤 한꺼번에 반영
+        unsure = set()  # 모든 방향을 다 본 뒤 한꺼번에 반영
         for first in proven:
             for step in (1, -1):
                 i, known = first + step, True
@@ -403,15 +400,10 @@ def us_same_basis(rows: list[dict], entries: dict) -> None:
                             or (dep and amort and abs(dep + amort - now) <= 0.02 * now):
                         break
                     known = known and low <= now <= high
-                    if not known:
+                    if not known or (amort and abs(now - amort) > 0.05 * now):  # 둘이 같으면 상각이 전부 무형자산 몫인 회사
                         unsure.add(i)
-                    elif amort and abs(now - amort) > 0.05 * now:  # 둘이 같으면 상각이 전부 무형자산 몫인 회사
-                        add.add(i)
                     i += step
-        for i in add:
-            rows[i]["감가상각비"] = value(i, total) + value(i, US_SPLIT[1])
-            rows[i]["감가상각비_출처"] = f"{US_ADDED}{total} + {US_SPLIT[1]}"
-        for i in unsure - add:
+        for i in unsure:
             del rows[i]["감가상각비"]
             rows[i]["감가상각비_출처"] = f"비움: {total}에 무형자산 상각이 들었는지 모름"
 
@@ -444,7 +436,9 @@ def us_rows(entries: dict) -> list[dict]:
                 row["순이익_비지배포함"] = have["ProfitLoss"][0]
             us_depreciation(ends, end, row)
             # 같은 결산일이 두 통화·두 기준으로 있으면 항목이 많은 쪽, 비슷하면 그 회사가 더 여러 해 쓴 통화 (참고용 달러 환산을 피함)
-            score = lambda r: (sum(k in r for k in ITEMS) // 4, years[r["통화"]], sum(k in r for k in ITEMS))  # noqa: E731
+            # (무형자산 상각보다 작아 비운 감가상각비도 있는 것으로 셈. 비웠다고 다른 통화 행으로 바뀌지 않게)
+            count = lambda r: sum(k in r for k in ITEMS) + r.get("감가상각비_출처", "").endswith(US_SHORT)  # noqa: E731
+            score = lambda r: (count(r) // 4, years[r["통화"]], count(r))  # noqa: E731
             if end not in rows or score(row) > score(rows[end]):
                 rows[end] = row
     out = [rows[k] for k in sorted(rows)]
