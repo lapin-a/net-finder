@@ -1493,7 +1493,11 @@ def _manual_shares(latest: dict, market: dict, close: dict, as_of: date) -> dict
         r = latest.get(t)
         if not m.get("발행주식수"):  # 전환우선주 환산만 적은 줄 (screen-edgar 출력 때 _manual_convertible이 씀)
             continue
-        if not r or t not in market or d > as_of.isoformat() or d <= (r.get("발행주식수_기준일") or ""):
+        if not r or t not in market or d > as_of.isoformat():
+            continue
+        # 자동 값이 가중평균이면 기준일(제출일)이 더 늦어도, 기간 말 이후의 실제 주식수를 씀 (SIDU 8/12 실제 1억 122만 주 vs 8/13 가중평균 8,527만 주)
+        weighted = t not in notes and (r.get("발행주식수_출처") or "").startswith("가중평균") and d >= r["종료일"]
+        if d <= (r.get("발행주식수_기준일") or "") and not weighted:
             continue
         shares = float(m["발행주식수"])
         market[t] = {"close": close[t], "shares": shares, "mktcap": shares * close[t]}
@@ -1631,6 +1635,11 @@ def _split_adjust(latest: dict, market: dict, factor: dict, month: str) -> dict:
             split = {b["t"][:10]: b["c"] for b in alpaca.bars([symbol], f"{d[:7]}-01", last_day, "1Day", "split").get(symbol, [])}
             days = [k for k in sorted(raw) if k <= d and split.get(k)]
             f_day = raw[days[-1]] / split[days[-1]] if days else factor[(t, prev)]
+            # 저장해 둔 일봉은 그 뒤 분할이 있기 전에 받은 것일 수 있음 (DCX: 12월 1:5 병합 전 일봉 + 후 월봉 → 병합이 덜 반영됨)
+            # → 같은 달 마지막 날의 배율이 월봉과 같아지게 맞춤
+            both = [k for k in sorted(raw) if split.get(k)]
+            if days:
+                f_day *= factor[(t, d[:7])] / (raw[both[-1]] / split[both[-1]])
         ratio = f_day / factor[(t, month)]
         if abs(ratio - 1) <= 0.01:
             continue

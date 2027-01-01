@@ -132,6 +132,39 @@ with open(ROOT / "manual_shares.csv", encoding="utf-8-sig") as f:
             late.add(m["티커"])
 check("수동 주식수의 공시 월이 기준일 월보다 늦은 곳은 이미 아는 FTFT뿐", sorted(late - LATE), [])
 
+# ---------------------------------------------------------------- 미국 주식수: 수동 값 고르기, 섞인 주가 캐시
+
+import main  # noqa: E402
+
+
+def manual_used(source, base, as_of="2026-11-30"):
+    """SIDU: 공시 8/12 현재 101,225,326주. 자동 값의 출처·기준일에 따라 어느 쪽을 쓰는지."""
+    latest = {"SIDU": {"종료일": "2026-06-30", "발행주식수_기준일": base, "발행주식수_출처": source}}
+    market = {"SIDU": {"close": 1.0, "shares": 85267410.0, "mktcap": 85267410.0}}
+    main._manual_shares(latest, market, {"SIDU": 1.0}, date.fromisoformat(as_of))
+    return round(market["SIDU"]["shares"])
+
+
+check("수동 주식수: 가중평균보다 먼저, 더 늦은 표지 값보다는 나중, 기준월 뒤 값은 안 씀",
+      (manual_used("가중평균", "2026-08-13"), manual_used("표지", "2026-08-13"), manual_used("가중평균", "2026-08-13", "2026-07-31")),
+      (101225326, 85267410, 85267410))
+
+
+class OldBars:
+    """12월 1:5 병합 전에 받아 둔 11월 일봉 (11/10에 1:10 병합)."""
+    def __init__(self, *a, **k): pass
+
+    def bars(self, symbols, start, end, timeframe, adjustment):
+        close = {"2026-11-05": (1, 10), "2026-11-30": (10, 10)}
+        return {symbols[0]: [{"t": d, "c": v[adjustment == "split"]} for d, v in close.items()]}
+
+
+kept, main.AlpacaClient = main.AlpacaClient, OldBars
+market = {"X": {"close": 10, "shares": 1000.0, "mktcap": 10000.0}}
+main._split_adjust({"X": {"발행주식수_기준일": "2026-11-05"}}, market, {("X", "2026-10"): 0.02, ("X", "2026-11"): 0.2}, "2026-11")
+main.AlpacaClient = kept
+check("병합 전에 받은 일봉과 병합 뒤 월봉이 섞여도 기준일 뒤 병합(1:10)만 반영", round(market["X"]["shares"], 6), 100.0)
+
 # ---------------------------------------------------------------- 한국 변화표·백업
 
 
