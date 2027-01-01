@@ -271,21 +271,23 @@ def us_custom(edgar, cik: str, name: str) -> dict:
     ns, found = "{http://www.xbrl.org/2003/instance}", {}
     reports = [f for f in edgar.filings(cik, ("10-K",), include_older=True) if f["filingDate"] >= "2019-07"]  # 그 전은 원본 형식이 달라 건너뜀
     for f in sorted(reports, key=lambda f: f["filingDate"]):
+        values = {}
         try:
             root = ElementTree.fromstring(edgar.filing_instance(cik, f["accessionNumber"]))
-        except (requests.RequestException, ElementTree.ParseError, LookupError, ValueError) as e:
+            ends = {}
+            for c in root.iter(ns + "context"):
+                start, end = c.find(f".//{ns}startDate"), c.find(f".//{ns}endDate")
+                if start is None or c.find(f".//{ns}segment") is not None:
+                    continue
+                if 350 <= (date.fromisoformat(end.text.strip()) - date.fromisoformat(start.text.strip())).days <= 380:
+                    ends[c.get("id")] = end.text.strip()
+            for x in root:
+                if x.tag.split("}")[-1] == name and x.get("contextRef") in ends and x.text:
+                    values[ends[x.get("contextRef")]] = [float(x.text), f["accessionNumber"]]
+        except (requests.RequestException, ElementTree.ParseError, LookupError, ValueError, AttributeError) as e:
             print(f"  원본을 못 읽음 {cik} {f['accessionNumber']}: {type(e).__name__}", flush=True)
             continue
-        ends = {}
-        for c in root.iter(ns + "context"):
-            start, end = c.find(f".//{ns}startDate"), c.find(f".//{ns}endDate")
-            if start is None or c.find(f".//{ns}segment") is not None:
-                continue
-            if 350 <= (date.fromisoformat(end.text.strip()) - date.fromisoformat(start.text.strip())).days <= 380:
-                ends[c.get("id")] = end.text.strip()
-        for x in root:
-            if x.tag.split("}")[-1] == name and x.get("contextRef") in ends and x.text:
-                found[ends[x.get("contextRef")]] = [float(x.text), f["accessionNumber"]]
+        found.update(values)
     return found
 
 
@@ -315,12 +317,12 @@ def us_company(edgar, cik: str) -> dict:
         except requests.RequestException as e:
             print(f"  공시 목록을 못 받음 {cik}: {type(e).__name__}", flush=True)
             custom = {}
-        totals = {t for t in US_TAGS["us-gaap"]["감가상각비"] if isinstance(t, str)}
+        tags = {t for x in US_TAGS["us-gaap"]["감가상각비"] for t in (x if isinstance(x, tuple) else (x,))}
         for end, have in found.get("us-gaap|USD", {}).items():
             if end in custom:
                 have["CustomDepreciationAndAmortization"] = custom[end]
-            elif end >= "2017":  # 원본을 못 읽은 해: 일부만 담긴 표준 합계가 들어가지 않게 비움
-                for t in totals & have.keys():
+            elif end >= "2017":  # 원본을 못 읽은 해: 일부만 담긴 표준 항목이 들어가지 않게 비움
+                for t in tags & have.keys():
                     del have[t]
     return found
 
@@ -373,40 +375,45 @@ def us_same_basis(rows: list[dict], entries: dict) -> None:
 
     같은 합계 항목에서 두 해 이상 확인됐을 때만 그 값을 쓰고, 한 해뿐이면 그해만의 일일 수 있어 비운다.
     이어진 옆 해도 같은 합계 항목이고 크기가 확인된 해들과 비슷하면(1.5배 안) 똑같이 더한다. 조금씩 달라져 그 범위를 벗어난 해는
-    합계에 무형자산 상각이 들었는지 알 수 없어 비운다. 한 해 사이 1.5배 넘게 뛴 곳은 적는 기준이 바뀐 것으로 보고 거기서 멈춘다."""
+    합계에 무형자산 상각이 들었는지 알 수 없어 비운다. 한 해 사이 1.5배 넘게 뛰었거나 합계가 유형 + 무형과 맞는 해는 적는 기준이
+    바뀐 것으로 보고 거기서 멈춘다."""
     groups = {}
     for i, r in enumerate(rows):
         source = r.get("감가상각비_출처", "")
         if source.startswith(US_ADDED):
             groups.setdefault((r["통화"], source[len(US_ADDED):].split(" + ")[0]), []).append(i)
+    days = [date.fromisoformat(r["결산일"]) for r in rows]
     for (unit, total), proven in groups.items():
         ends = entries[f"us-gaap|{unit}"]
         value = lambda i, tag: abs(ends.get(rows[i]["결산일"], {}).get(tag, [0])[0])  # noqa: E731
-        if len(proven) < 2:
+        if (days[proven[-1]] - days[proven[0]]).days < 350:  # 한 해뿐 (결산일을 바꿔 기간이 겹치는 두 행도 한 해로 봄)
             for i in proven:
                 del rows[i]["감가상각비"]
                 rows[i]["감가상각비_출처"] = f"비움: {total}가 세부 항목보다 작음"
             continue
         low, high = min(value(i, total) for i in proven) / 1.5, max(value(i, total) for i in proven) * 1.5
+        add, unsure = set(), set()  # 모든 방향을 다 본 뒤 한꺼번에 반영
         for first in proven:
             for step in (1, -1):
                 i, known = first + step, True
-                while 0 <= i < len(rows) and i not in proven:
-                    a, b = rows[i - step], rows[i]
-                    gap = abs((date.fromisoformat(a["결산일"]) - date.fromisoformat(b["결산일"])).days)
-                    if gap > 380 or b["통화"] != unit or b.get("감가상각비_출처") != total:
-                        break
-                    now, amort, beside = value(i, total), value(i, US_SPLIT[1]), value(i - step, total)
-                    if not beside / 1.5 <= now <= beside * 1.5:
+                while 0 <= i < len(rows) and i not in proven and 350 <= abs((days[i] - days[i - step]).days) <= 380:
+                    now, beside = value(i, total), value(i - step, total)
+                    dep, amort = value(i, US_SPLIT[0]), value(i, US_SPLIT[1])
+                    if rows[i]["통화"] != unit or rows[i].get("감가상각비_출처") != total or not beside / 1.5 <= now <= beside * 1.5 \
+                            or (dep and amort and abs(dep + amort - now) <= 0.02 * now):
                         break
                     known = known and low <= now <= high
-                    if amort > 0.05 * now and abs(now - amort) > 0.05 * now:  # 둘이 같으면 상각이 전부 무형자산 몫인 회사
-                        if known:
-                            b["감가상각비"], b["감가상각비_출처"] = now + amort, f"{US_ADDED}{total} + {US_SPLIT[1]}"
-                        else:
-                            del b["감가상각비"]
-                            b["감가상각비_출처"] = f"비움: {total}에 무형자산 상각이 들었는지 모름"
+                    if not known:
+                        unsure.add(i)
+                    elif amort and abs(now - amort) > 0.05 * now:  # 둘이 같으면 상각이 전부 무형자산 몫인 회사
+                        add.add(i)
                     i += step
+        for i in add:
+            rows[i]["감가상각비"] = value(i, total) + value(i, US_SPLIT[1])
+            rows[i]["감가상각비_출처"] = f"{US_ADDED}{total} + {US_SPLIT[1]}"
+        for i in unsure - add:
+            del rows[i]["감가상각비"]
+            rows[i]["감가상각비_출처"] = f"비움: {total}에 무형자산 상각이 들었는지 모름"
 
 
 def us_rows(entries: dict) -> list[dict]:

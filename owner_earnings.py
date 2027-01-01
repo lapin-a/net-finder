@@ -12,6 +12,7 @@
 """
 import csv
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +27,10 @@ from collectors import AlpacaClient, EdgarClient
 FOLDER = Path(__file__).resolve().parent / "data/analysis/edgar"
 TICKERS = ("AAPL MSFT GOOGL AMZN NVDA META AVGO TSLA LLY WMT COST ORCL NFLX JNJ LIN CVX PG KO PEP HD MRK ABBV ADBE CRM CAT "
            "XOM CSCO MCD").split()
+
+
+COLUMNS = ["티커", "결산일", "주가", "주가일", "시가총액_십억달러", "오너이익_십억달러", "오너이익_주식보상안더함_십억달러", "오너이익수익률(%)", "연성장률(%)",
+           "주식수감소율(%)", "위대한기업(%)", "평범한기업(%)", "수익률_주식보상안더함(%)", "연성장률_주식보상안더함(%)", "겹침없는합(%)", "비운 이유"]
 
 
 def growth(values: list[float | None]) -> float | None:
@@ -47,21 +52,42 @@ def last_in_a_row(rows: list[dict]) -> list[dict]:
     return rows[start:]
 
 
-def average_shares(edgar: EdgarClient, cik: str) -> list[dict]:
-    """희석 평균주식수 공시 값 (요즘 희석 값을 내지 않는 회사는 기본 평균주식수). 회사 번호가 바뀐 곳은 예전 번호 것도."""
-    found, outstanding = {"Diluted": [], "Basic": []}, []
+def average_shares(edgar: EdgarClient, cik: str) -> tuple[list[dict], list[str]]:
+    """(값, 못 받은 까닭). 희석 평균주식수 공시 값 (요즘 희석 값을 내지 않는 회사는 기본 평균주식수). 회사 번호가 바뀐 곳은 예전 번호 것도."""
+    found, outstanding, why = {"Diluted": [], "Basic": []}, [], []
     for number in [x for x in (US_OLD_CIK.get(cik), cik) if x]:
-        facts = edgar.company_facts(number)["facts"]
+        try:
+            facts = edgar.company_facts(number)["facts"]
+        except (requests.RequestException, ValueError, KeyError) as e:
+            why.append(f"회사 번호 {number}의 주식수를 못 받음({type(e).__name__})")
+            continue
         get = lambda group, tag: facts.get(group, {}).get(tag, {}).get("units", {}).get("shares", [])  # noqa: E731
         found["Diluted"] += get("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding")
         found["Basic"] += get("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic")
         outstanding += get("dei", "EntityCommonStockSharesOutstanding")
+    need = {"start", "end", "val", "filed", "form"}
+    found = {k: [x for x in v if need <= x.keys()] for k, v in found.items()}
     last = {k: max((x["end"] for x in v), default="") for k, v in found.items()}
     out = found["Diluted" if last["Diluted"][:4] >= last["Basic"][:4] else "Basic"]
     real = max(outstanding, key=lambda x: x["end"])["val"] if outstanding else 0
     # 주식수를 천·백만 주 단위로 잘못 적은 공시 (맥도날드 등): 표지의 발행주식수와 견줘 맞춤. 500배 안쪽 차이는 주식분할일 수 있어 둠
-    return [{**x, "val": x["val"] * next((m for m in (1000, 10 ** 6) if real / 50 <= x["val"] * m <= real * 50), 1)}
-            if 0 < x["val"] * 500 < real else x for x in out]
+    out = [{**x, "val": x["val"] * next((m for m in (1000, 10 ** 6) if real / 50 <= x["val"] * m <= real * 50), 1)}
+           if 0 < x["val"] * 500 < real else x for x in out]
+    return out, why
+
+
+def prices(alpaca: AlpacaClient, tickers: list[str], period: tuple, kind: str) -> dict[str, list[dict]]:
+    """{티커: 일봉}. Alpaca는 모르는 종목이 하나만 있어도 요청 전체를 거절하므로, 그때는 반씩 나눠 다시 받는다."""
+    names = {re.sub(r"-([A-Z])$", r".\1", t): t for t in tickers}  # BRK-B (SEC) = BRK.B (Alpaca)
+    try:
+        return {names[k]: v for k, v in alpaca.bars(list(names), *period, kind).items()}
+    except RuntimeError as e:
+        if "HTTP 400" not in str(e):  # 인증·기간 문제처럼 모든 종목에 걸리는 오류
+            raise
+    if len(tickers) == 1:
+        return {}
+    half = len(tickers) // 2
+    return {**prices(alpaca, tickers[:half], period, kind), **prices(alpaca, tickers[half:], period, kind)}
 
 
 def share_counts(shares: list[dict], raw: list[dict], split: list[dict]) -> tuple[dict, float | None]:
@@ -89,10 +115,12 @@ def company(ticker: str, rows: list[dict], shares: list[dict], raw: list[dict], 
         why.append("주가 없음")
     elif not now:
         why.append("주식수 없음")
-    units = {r["통화"] for r in rows}
-    dollar = units == {"USD"}
+    units = [r["통화"] for r in rows]
+    dollar, five_dollar, same = units[-1] == "USD", set(units[-5:]) == {"USD"}, len(set(units)) == 1 and units[0] != ""
     if not dollar:  # 환율과 ADR 비율을 모르므로 달러로 견주는 값은 비움
-        why.append(f"달러 공시가 아님({', '.join(sorted(units))})")
+        why.append(f"달러 공시가 아님({units[-1] or '통화 모름'})")
+    if not same:
+        why.append("성장률: 해마다 통화가 다르거나 모름")
     cap = price * now if price and now and dollar else None
     if len(rows) < 6:
         why.append(f"이어진 회계연도 {len(rows)}개뿐")
@@ -111,11 +139,11 @@ def company(ticker: str, rows: list[dict], shares: list[dict], raw: list[dict], 
         why.append("주식수 감소율을 잴 연간 주식수 없음")
     elif now and start:
         why.append(f"주식수 감소율은 {rows[start]['결산일'][:4]}년부터")
-    five = full[-5:] if len(full) >= 5 and None not in full[-5:] else None
+    five = full[-5:] if len(full) >= 5 and None not in full[-5:] and five_dollar else None
     rate, rate_plain = (v[-1] / cap if cap and v[-1] is not None else None for v in (full, plain))
-    up, up_plain = (growth(v) if len(units) == 1 else None for v in (full, plain))
+    up, up_plain = (growth(v) if same else None for v in (full, plain))
     for name, v, g in (("성장률", full, up), ("성장률(주식보상 안 더함)", plain, up_plain)):
-        if g is None and len(v) == 6 and None not in v:
+        if same and g is None and len(v) == 6 and None not in v:
             why.append(f"{name}: 3년 평균이 0 이하")
     add = lambda *v: None if None in v else sum(v)  # noqa: E731
     percent = lambda v: "" if v is None else round(v * 100, 1)  # noqa: E731
@@ -150,18 +178,19 @@ def main(tickers: list[str]) -> None:
     alpaca = AlpacaClient(os.environ["ALPACA_KEY_ID"], os.environ["ALPACA_SECRET_KEY"])
     today = datetime.now(timezone.utc).date()  # 한국 날짜로 어제는 미국에서 아직 장중일 수 있음
     period = (str(today - timedelta(days=6 * 366)), str(today - timedelta(days=1)), "1Day")
-    raw, split = alpaca.bars(chosen, *period, "raw"), alpaca.bars(chosen, *period, "split")
-
-    def shares(ticker):
-        try:
-            return average_shares(edgar, table[ticker][0]["CIK"])
-        except requests.RequestException as e:
-            print(f"{ticker}: 주식수를 못 받음 ({type(e).__name__})")
-            return []
+    raw, split = prices(alpaca, chosen, period, "raw"), prices(alpaca, chosen, period, "split")
 
     with ThreadPoolExecutor(5) as pool:
-        found = dict(zip(chosen, pool.map(shares, chosen)))
-    out = [company(t, table[t], found[t], raw.get(t, []), split.get(t, [])) for t in chosen]
+        found = dict(zip(chosen, pool.map(lambda t: average_shares(edgar, table[t][0]["CIK"]), chosen)))
+    out = []
+    for t in chosen:
+        shares, why = found[t]
+        try:
+            row = company(t, table[t], shares, raw.get(t, []), split.get(t, []))
+        except (LookupError, ValueError, TypeError, ZeroDivisionError) as e:
+            row = {**dict.fromkeys(COLUMNS, ""), "티커": t, "비운 이유": f"자료 오류로 계산 못 함({type(e).__name__}: {e})"}
+        row["비운 이유"] = ", ".join(x for x in (*why, row["비운 이유"]) if x)
+        out.append(row)
     print("티커   수익률  성장률  감소율 | 위대 | 평범 | 겹침 없음")
     for o in out:
         print(f"{o['티커']:5} {o['오너이익수익률(%)']!s:>6} {o['연성장률(%)']!s:>6} {o['주식수감소율(%)']!s:>6} | "
@@ -169,7 +198,7 @@ def main(tickers: list[str]) -> None:
     if not tickers:
         path = FOLDER / "오너이익_시험_미국.csv"
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.DictWriter(f, list(out[0]))
+            w = csv.DictWriter(f, COLUMNS)
             w.writeheader()
             w.writerows(out)
         print(path)
