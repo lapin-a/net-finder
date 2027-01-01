@@ -8,6 +8,7 @@
 
 빈칸 = 그 항목을 찾지 못함 (0과 다름. 0은 회사가 0이나 '－'로 적은 것). 지출은 양수. 금액은 보고 통화 그대로 ('통화' 열).
 '…_출처' 열에 값을 읽은 항목 이름을 남긴다. 자본지출은 유형자산 취득이고 무형자산 취득은 따로 (한 줄로 묶어 적은 회사는 자본지출에 합쳐 있음).
+출처가 '추정…'이면 공시에 합계가 없어 두 항목을 더한 값, '비움…'이면 일부만 잡혀 일부러 비운 칸.
 """
 import csv
 import gzip
@@ -27,6 +28,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import date
 from itertools import combinations
 from pathlib import Path
+from xml.etree import ElementTree
 
 import requests
 from dotenv import load_dotenv
@@ -173,7 +175,7 @@ US_TAGS = {
         "순이익": ["NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss"],
         "영업현금흐름": ["NetCashProvidedByUsedInOperatingActivities",
                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
-        "감가상각비": ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet", "DepreciationAndAmortization",
+        "감가상각비": ["CustomDepreciationAndAmortization", "DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet", "DepreciationAndAmortization",
                   ("OtherDepreciationAndAmortization", "AmortizationOfIntangibleAssets"), ("Depreciation", "AmortizationOfIntangibleAssets")],
         "영업권상각": [],
         "주식보상비용": ["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense",
@@ -228,19 +230,127 @@ def us_entries(facts: dict) -> dict:
     return found
 
 
+# 지주회사 전환·본사 이전으로 SEC 회사 번호(CIK)가 바뀐 회사: {지금 번호: 예전 번호}. 예전 번호의 연간 값을 이어 붙인다.
+# 승계 공시(8-K12B)에 적힌 전 회사이거나, 겹치는 기간의 숫자가 같은 것을 확인한 곳만 적음 (2026-12 기준).
+US_OLD_CIK = {
+    "0002115436": "0000034088",  # XOM
+    "0002134688": "0000096021",  # SYY
+    "0002161815": "0001001085",  # BN
+    "0002154631": "0001533232",  # BEP
+    "0002155396": "0001406234",  # BIP
+    "0002058897": "0001071371",  # CIB (Bancolombia)
+    "0002152623": "0001593538",  # JSM (Navient)
+    "0002126198": "0001575828",  # XPRO
+    "0002115119": "0001723596",  # CLBK
+    "0002119322": "0001438231",  # DMRC
+    "0002086841": "0001117171",  # CBAT
+    "0002152859": "0001581804",  # NVGS
+    "0002063345": "0001978867",  # CDLR
+    "0002012383": "0001364742",  # BLK
+    "0002011641": "0001832433",  # FERG
+    "0001996862": "0001144519",  # BG
+    "0001915657": "0000048039",  # DINO (HollyFrontier)
+    "0002013745": "0001340122",  # CLMT
+    "0002024218": "0001549922",  # SMC
+    "0002082866": "0001115055",  # PNFP
+    "0002064307": "0001822250",  # LOGC
+    "0001953021": "0001036848",  # MPU
+    "0001958086": "0001000229",  # CLB
+    "0001895262": "0001458891",  # NE
+    "0001993727": "0000896494",  # SNT
+    "0001992243": "0001844224",  # TE (FREYR)
+    "0001937653": "0001403752",  # ZYME
+    "0001883685": "0001772757",  # DKNG
+}
+# 감가상각비 합계를 회사 자체 항목으로만 적어 companyfacts에 없는 회사: 연차보고서 원본에서 읽는다.
+US_CUSTOM = {"0000858877": "DepreciationAmortizationAndOther"}  # CSCO
+
+
+def us_custom(edgar, cik: str, name: str) -> dict:
+    """연차보고서 원본에서 회사 자체 항목의 12개월 값. {결산일: [값, 문서]}. 보고서마다 3년치라 하나를 못 읽어도 대개 옆 보고서로 채워진다."""
+    ns, found = "{http://www.xbrl.org/2003/instance}", {}
+    reports = [f for f in edgar.filings(cik, ("10-K",), include_older=True) if f["filingDate"] >= "2019-07"]  # 그 전은 원본 형식이 달라 건너뜀
+    for f in sorted(reports, key=lambda f: f["filingDate"]):
+        try:
+            root = ElementTree.fromstring(edgar.filing_instance(cik, f["accessionNumber"]))
+        except (requests.RequestException, ElementTree.ParseError, LookupError, ValueError) as e:
+            print(f"  원본을 못 읽음 {cik} {f['accessionNumber']}: {type(e).__name__}", flush=True)
+            continue
+        ends = {}
+        for c in root.iter(ns + "context"):
+            start, end = c.find(f".//{ns}startDate"), c.find(f".//{ns}endDate")
+            if start is None or c.find(f".//{ns}segment") is not None:
+                continue
+            if 350 <= (date.fromisoformat(end.text.strip()) - date.fromisoformat(start.text.strip())).days <= 380:
+                ends[c.get("id")] = end.text.strip()
+        for x in root:
+            if x.tag.split("}")[-1] == name and x.get("contextRef") in ends and x.text:
+                found[ends[x.get("contextRef")]] = [float(x.text), f["accessionNumber"]]
+    return found
+
+
+def us_company(edgar, cik: str) -> dict:
+    """한 회사의 us_entries. 번호가 바뀐 회사는 예전 번호의 값을 이어 붙인다.
+    겹치는 해는 항목마다 지금 번호의 값을 쓰고, 지금 번호에 없는 항목만 예전 번호에서 채운다."""
+    found = {}
+    for number in [x for x in (US_OLD_CIK.get(cik), cik) if x]:
+        try:
+            entries = us_entries(edgar.company_facts(number))
+        except requests.HTTPError as e:
+            if e.response.status_code != 404 or cik not in US_OLD_CIK:
+                raise
+            continue  # 갓 바뀐 회사는 새 번호에 아직 재무 자료가 없음
+        for key, ends in entries.items():
+            for end, have in ends.items():
+                kept = found.setdefault(key, {}).setdefault(end, {})
+                for choices in US_TAGS[key.split("|")[0]].values():
+                    tags = {t for x in choices for t in (x if isinstance(x, tuple) else (x,))}
+                    if tags & have.keys():
+                        for t in tags & kept.keys() - {"ProfitLoss"}:  # 비지배 포함 순이익은 따로 쓰는 값이라 둠
+                            del kept[t]
+                kept.update(have)
+    if cik in US_CUSTOM:
+        try:
+            custom = us_custom(edgar, cik, US_CUSTOM[cik])
+        except requests.RequestException as e:
+            print(f"  공시 목록을 못 받음 {cik}: {type(e).__name__}", flush=True)
+            custom = {}
+        totals = {t for t in US_TAGS["us-gaap"]["감가상각비"] if isinstance(t, str)}
+        for end, have in found.get("us-gaap|USD", {}).items():
+            if end in custom:
+                have["CustomDepreciationAndAmortization"] = custom[end]
+            elif end >= "2017":  # 원본을 못 읽은 해: 일부만 담긴 표준 합계가 들어가지 않게 비움
+                for t in totals & have.keys():
+                    del have[t]
+    return found
+
+
 US_SPLIT = ("Depreciation", "AmortizationOfIntangibleAssets")
 US_PAIRS = [x for tags in US_TAGS.values() for x in tags["감가상각비"] if isinstance(x, tuple)]  # (감가상각비, 무형자산 상각)
+US_TOTALS = [t for tags in US_TAGS.values() for t in tags["감가상각비"] if isinstance(t, str)]  # 합계 항목
 
 
 def us_depreciation(ends: dict, end: str, row: dict) -> None:
-    """감가상각비 보정. 유형·무형을 따로 적는 회사에서 한쪽만 잡힌 해를 걸러 낸다."""
+    """감가상각비 보정. 합계 항목에 일부만 담겼거나, 유형·무형 중 한쪽만 잡힌 해를 가려낸다."""
     have, source = ends[end], row.get("감가상각비_출처", "")
-    both = [have[t][0] for t in US_SPLIT if t in have]
-    if len(both) == 2 and sum(both) > 1.2 * abs(row.get("감가상각비", 0)):  # 합계 항목이 실은 일부만 담은 해
-        row["감가상각비"], row["감가상각비_출처"] = sum(both), " + ".join(US_SPLIT)
-        return
+    now, size = row.get("감가상각비", 0), {t: abs(v[0]) for t, v in have.items()}
+    dep, amort = (size.get(t, 0) for t in US_SPLIT)
     parts = max((have[t][0] for p in US_PAIRS for t in p if t in have), default=0)
-    if parts > 1.2 * abs(row.get("감가상각비", parts)):
+    if source in US_TOTALS:
+        # 이 합계가 세부보다 작거나, 무형자산 상각을 더해야 다른 합계와 맞거나, 유형자산 감가상각비와 같으면 → 세부를 다 담은 다른 합계를 씀
+        others = [t for t in US_TOTALS if size.get(t, 0) > 1.03 * now and 0.95 * max(parts, dep + amort) <= size[t] <= 10 * max(now, parts, dep + amort)]  # 10배 넘게 크면 단위 오류 등으로 보고 쓰지 않음
+        fits = [t for t in others if amort and abs(size[t] - now - amort) <= 0.02 * size[t]]
+        if others and (now < 0.95 * parts or fits or (dep and abs(now - dep) <= 0.01 * dep)):
+            row["감가상각비_출처"] = (fits or others)[0]
+            row["감가상각비"] = size[row["감가상각비_출처"]]
+            return
+    if all(t in have for t in US_SPLIT) and dep + amort > 1.2 * now:  # 합계 항목이 실은 일부만 담은 해
+        row["감가상각비"], row["감가상각비_출처"] = dep + amort, " + ".join(US_SPLIT)
+        return
+    if source in US_TOTALS and not dep and 0 < now < 0.95 * amort <= 100 * now:  # 무형자산 상각보다 작은 합계 = 그 몫이 빠짐 (100배 넘으면 단위 오류)
+        row["감가상각비"], row["감가상각비_출처"] = now + amort, f"{US_ADDED}{source} + {US_SPLIT[1]}"
+        return
+    if parts > 1.2 * now and "감가상각비" in row:
         del row["감가상각비"]
         row["감가상각비_출처"] = f"비움: {source}가 세부 항목보다 작음"
         return
@@ -253,6 +363,50 @@ def us_depreciation(ends: dict, end: str, row: dict) -> None:
     if any(source == p[1] for p in pairs) or any(p[1] in v for p in pairs for v in near):
         del row["감가상각비"]
         row["감가상각비_출처"] = f"비움: {source}만 있음"
+
+
+US_ADDED = "추정(합계에 빠진 무형자산 상각을 더함): "
+
+
+def us_same_basis(rows: list[dict], entries: dict) -> None:
+    """무형자산 상각을 더한 해의 뒤처리. 해마다 기준이 달라지지 않게 한다.
+
+    같은 합계 항목에서 두 해 이상 확인됐을 때만 그 값을 쓰고, 한 해뿐이면 그해만의 일일 수 있어 비운다.
+    이어진 옆 해도 같은 합계 항목이고 크기가 확인된 해들과 비슷하면(1.5배 안) 똑같이 더한다. 조금씩 달라져 그 범위를 벗어난 해는
+    합계에 무형자산 상각이 들었는지 알 수 없어 비운다. 한 해 사이 1.5배 넘게 뛴 곳은 적는 기준이 바뀐 것으로 보고 거기서 멈춘다."""
+    groups = {}
+    for i, r in enumerate(rows):
+        source = r.get("감가상각비_출처", "")
+        if source.startswith(US_ADDED):
+            groups.setdefault((r["통화"], source[len(US_ADDED):].split(" + ")[0]), []).append(i)
+    for (unit, total), proven in groups.items():
+        ends = entries[f"us-gaap|{unit}"]
+        value = lambda i, tag: abs(ends.get(rows[i]["결산일"], {}).get(tag, [0])[0])  # noqa: E731
+        if len(proven) < 2:
+            for i in proven:
+                del rows[i]["감가상각비"]
+                rows[i]["감가상각비_출처"] = f"비움: {total}가 세부 항목보다 작음"
+            continue
+        low, high = min(value(i, total) for i in proven) / 1.5, max(value(i, total) for i in proven) * 1.5
+        for first in proven:
+            for step in (1, -1):
+                i, known = first + step, True
+                while 0 <= i < len(rows) and i not in proven:
+                    a, b = rows[i - step], rows[i]
+                    gap = abs((date.fromisoformat(a["결산일"]) - date.fromisoformat(b["결산일"])).days)
+                    if gap > 380 or b["통화"] != unit or b.get("감가상각비_출처") != total:
+                        break
+                    now, amort, beside = value(i, total), value(i, US_SPLIT[1]), value(i - step, total)
+                    if not beside / 1.5 <= now <= beside * 1.5:
+                        break
+                    known = known and low <= now <= high
+                    if amort > 0.05 * now and abs(now - amort) > 0.05 * now:  # 둘이 같으면 상각이 전부 무형자산 몫인 회사
+                        if known:
+                            b["감가상각비"], b["감가상각비_출처"] = now + amort, f"{US_ADDED}{total} + {US_SPLIT[1]}"
+                        else:
+                            del b["감가상각비"]
+                            b["감가상각비_출처"] = f"비움: {total}에 무형자산 상각이 들었는지 모름"
+                    i += step
 
 
 def us_rows(entries: dict) -> list[dict]:
@@ -286,7 +440,9 @@ def us_rows(entries: dict) -> list[dict]:
             score = lambda r: (sum(k in r for k in ITEMS) // 4, years[r["통화"]], sum(k in r for k in ITEMS))  # noqa: E731
             if end not in rows or score(row) > score(rows[end]):
                 rows[end] = row
-    return [rows[k] for k in sorted(rows)]
+    out = [rows[k] for k in sorted(rows)]
+    us_same_basis(out, entries)
+    return out
 
 
 US_CACHE = DATA / "cache/edgar_cashflow.json.gz"  # 뽑아 둔 항목 (--no-fetch로 규칙만 다시 적용할 때)
@@ -308,7 +464,7 @@ def us(fetch: bool = True, workers: int = 6) -> None:
 
     def one(cik):
         try:
-            return us_entries(edgar.company_facts(cik)), ""
+            return us_company(edgar, cik), ""
         except requests.HTTPError as e:
             return {}, f"HTTP {e.response.status_code}"
         except (requests.RequestException, ValueError, KeyError) as e:
