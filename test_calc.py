@@ -165,6 +165,53 @@ main._split_adjust({"X": {"발행주식수_기준일": "2026-11-05"}}, market, {
 main.AlpacaClient = kept
 check("병합 전에 받은 일봉과 병합 뒤 월봉이 섞여도 기준일 뒤 병합(1:10)만 반영", round(market["X"]["shares"], 6), 100.0)
 
+# ---------------------------------------------------------------- 한국 재무: 통화, 단위, 결산월, 자기주식
+
+import analysis  # noqa: E402
+
+
+def dart_rows(year, code):
+    """가짜 다중회사 응답. A: 위안화 회사, B: 2025 사업보고서만 단위가 1,000배(신영스팩11호), C: 6월 결산."""
+    def acct(corp, ca, tl, ni, day, unit="KRW"):
+        return [{"corp_code": corp, "fs_div": "CFS", "sj_div": s, "account_nm": n, "thstrm_amount": f"{v:,}", "thstrm_add_amount": "",
+                 "currency": unit, "thstrm_dt": f"{day} 현재"}
+                for s, n, v in (("BS", "유동자산", ca), ("BS", "부채총계", tl), ("IS", "당기순이익", ni))]
+    month = {"11013": "03.31", "11012": "06.30", "11014": "09.30", "11011": "12.31"}[code]
+    june = {"11013": f"{year}.09.30", "11012": f"{year}.12.31", "11014": f"{year}.03.31", "11011": f"{year}.06.30"}[code]
+    k = 1000 if (year, code) == ("2025", "11011") else 1
+    return [*acct("A", 300, 100, 10, f"{year}.{month}", "CNY"), *acct("B", 2229226648 * k, 1956836648 * k, 5 * k, f"{year}.{month}"),
+            *acct("C", 50, 20, 1, june)]
+
+
+class Dart:
+    def multi_major_accounts(self, corps, year, code):
+        return dart_rows(year, code)
+
+
+kr_all = analysis.dart_multi_records(Dart(), ["A", "B", "C"], 2025, 2026, progress=lambda m: None, to_krw=lambda c, d: 200)
+check("위안화 재무를 원화로 (300위안 × 200원)", kr_all["A"][1][2025]["current_assets"], 60000)
+check("환율을 모르면 비움", analysis.dart_multi_records(Dart(), ["A"], 2025, 2025, progress=lambda m: None)["A"][1][2025]["current_assets"], None)
+check("신영스팩11호: 한 기간만 1,000배인 유동자산·부채를 고침",
+      (kr_all["B"][1][2025]["current_assets"], kr_all["B"][1][2025]["total_liabilities"]), (2229226648, 1956836648))
+june = analysis.dart_calendar_quarters(kr_all["C"][0])
+check("6월 결산: 2026년 3분기 칸에 2026-09-30 재무 (2026 사업연도 1분기 보고서)",
+      (june[(2026, 3)]["bs_end"], june[(2026, 3)]["report"]), ("2026-09-30", "2026-11013"))
+march = {(y, q): {"bs_end": e, "ni_ytd": v} for y, q, e, v in (
+    (2025, 2, "2025-09-30", 20), (2025, 3, "2025-12-31", 30), (2026, 4, "2026-03-31", 40), (2026, 3, "2026-12-31", 99))}
+check("3월 결산: 사업보고서(2026-03)의 직전 분기는 2025-12 (2026-12가 아님)", analysis._dart_prev(march, 2026, 4)["ni_ytd"], 30)
+shares = lambda *s: [{"shares": n, "close": c} for n, c in s]  # noqa: E731
+check("자기주식: 1:5 병합이면 1/5로", main.kr_share_changes(shares((1000, 100), (200, 500)), 100)[0], 20.0)
+check("자기주식: 소각이면 준 만큼 뺌", main.kr_share_changes(shares((1000, 100), (950, 102)), 100)[0], 50)
+check("자기주식: 주가가 올라도 준 수가 자기주식 안이면 소각 (삼천리), 넘으면 감자·인적분할 (한화)",
+      (main.kr_share_changes(shares((1000, 100), (890, 115)), 150)[0], main.kr_share_changes(shares((1000, 100), (750, 133)), 80)[0]), (40, 60.0))
+check("자기주식: 병합 뒤 소각", main.kr_share_changes(shares((1000, 100), (200, 500), (190, 510)), 100)[0], 10.0)
+check("자기주식: 1:2 분할이면 2배, 증자면 그대로",
+      (main.kr_share_changes(shares((1000, 100), (2000, 50)), 100)[0], main.kr_share_changes(shares((1000, 100), (1300, 90)), 100)[0]), (200, 100))
+check("보통주 이름", [analysis.dart_is_common(k) for k in
+                ("보통주", "보통주식", "의결권 있는 주식\n(보통주)", "의결권 있는 주식", "우선주", "종류주식", "의결권 없는 주식", "기타주식")],
+      [True] * 4 + [False] * 4)
+check("자기주식 총계가 '-'뿐이면 모름", analysis.dart_treasury_end([], [{"acqs_mth1": "총계", "stock_knd": "보통주", "trmend_qy": "-"}]), None)
+
 # ---------------------------------------------------------------- 한국 변화표·백업
 
 

@@ -1262,7 +1262,7 @@ def screen_dart(args: list[str]) -> Path:
           + (f" / 자사주매입 {buyback_year}년 vs {buyback_year - 1}년" if buyback_year else ""))
 
     if "--treasury" in args:
-        kr_treasury(market, rows, period)
+        kr_treasury(market, rows, period, bas_dd)
     passed, stages = analysis.screen_net_net(rows, period, market, max_ratio, profit_years, profit_status,
                                              buyback_up="--no-buyback" not in args, buyback=buyback)
     if "--minority" in args:  # 비지배지분을 순유동자산에서 빼고 비율 조건을 다시 봄 (통과 종목만 DART 회사별 호출, 캐시)
@@ -1287,67 +1287,135 @@ def screen_dart(args: list[str]) -> Path:
     return DATA_DIR / name
 
 
+def _kr_reports(period) -> dict:
+    """종목코드 → 일괄 결과의 그 기간 행 (보고서·재무기준일·환율). 결산월이 12월이 아닌 회사는 달력 분기와 보고서 코드가 다르다."""
+    kind, key = ("분기", "기간") if "Q" in str(period) else ("연간", "연도")
+    return {r["종목코드"]: r for r in _load_csv(DATA_DIR / f"analysis/dart/batch_상장사_{kind}.csv") if r[key] == str(period)}
+
+
 def kr_minority(codes: list[str], period) -> dict:
-    """종목코드 → 그 기간 연결재무상태표의 비지배지분 (연결이 없으면 0). period: 2026Q2 또는 연도.
+    """종목코드 → 그 기간 연결재무상태표의 비지배지분(원화) (연결이 없으면 0). period: 2026Q2 또는 연도.
     DART 회사별 호출(캐시 data/cache/dart_single). 한도 초과 등으로 못 받은 종목은 None."""
-    corps = _corp_codes_by_stock()
-    year, q = (int(period[:4]), int(period[-1])) if "Q" in str(period) else (int(period), 4)
+    corps, reports = _corp_codes_by_stock(), _kr_reports(period)
     dart = DartClient(os.getenv("DART_API_KEY", ""), cache_dir=DATA_DIR / "cache/dart_single")
     out, failed = {}, []
     for code in codes:
-        if code not in corps:
+        if code not in corps or code not in reports:
             continue
         try:
-            rows = dart.financial_statements(corps[code], str(year), analysis.DART_REPORT_CODE[q], "CFS")
+            rows = dart.financial_statements(corps[code], *reports[code]["보고서"].split("-"), "CFS")
         except RuntimeError as e:  # 한도 초과 등: 캐시에 있는 뒤 종목은 계속 읽도록 멈추지 않음
             failed.append((code, str(e)[:60]))
             continue
-        out[code] = analysis.dart_minority_interest(rows)
+        out[code] = analysis.dart_minority_interest(rows) * float(reports[code]["환율"] or 1)
     if failed:
         print(f"비지배지분 못 받음 {len(failed)}/{len(codes)}종목 ({failed[0][1]})", flush=True)
     return {c: out.get(c) for c in codes}
 
 
-def kr_treasury(market: dict, rows: list[dict], period) -> None:
+def kr_share_changes(snapshots: list[dict], treasury: float) -> tuple[float, str]:
+    """월말 [{"shares", "close"}] 순서대로 상장주식수 변화를 따라가며 자기주식 수를 지금 기준으로 바꾼다. 반환: (자기주식, 설명)
+
+    - 병합·감자·인적분할: 주식수가 반 가까이 이하로 줄거나, 가진 자기주식보다 많이 줄면서 주가가 오름 → 자기주식도 같은 비율로 줄임.
+      병합 비율은 1/정수에 가까우면(±10%) 그 값으로 보고, 더 줄어든 몫은 소각으로 봄
+    - 분할·무상증자: 주식수가 정수배(±2%)가 되고 주가가 그만큼 내림 → 자기주식도 같은 비율로 늘림
+    - 그 밖에 줄어든 주식수는 자기주식 소각 → 두 번 빼지 않게 자기주식에서 뺌. 늘어난 것(증자·전환)은 자기주식과 무관
+    """
+    notes = []
+    for a, b in zip(snapshots, snapshots[1:]):
+        k, p = b["shares"] / a["shares"], b["close"] / a["close"] if a["close"] else 1
+        before = a["shares"]
+        moved = abs(math.log(p * k)) < abs(math.log(p)) if p > 0 else False  # 주가가 주식수와 반대로 움직임
+        if k < 0.55 or (k < 0.9 and moved and before - b["shares"] > treasury):
+            n = round(1 / k)
+            ratio = 1 / n if n >= 2 and abs(k * n - 1) <= 0.1 else k
+            treasury, before = treasury * ratio, before * ratio
+            notes.append(f"병합·감자 ×{ratio:.4g}")
+        elif k >= 1.9 and abs(k / round(k) - 1) <= 0.02 and moved:
+            treasury, before = treasury * round(k), b["shares"]
+            notes.append(f"분할 ×{round(k)}")
+        if b["shares"] < before:
+            treasury = max(treasury - (before - b["shares"]), 0)
+    return treasury, ", ".join(notes)
+
+
+def kr_treasury(market: dict, rows: list[dict], period, bas_dd: str) -> None:
     """market(KRX market_data)의 시가총액·주식수에서 그 기간 말 자기주식을 뺀다 (제자리 수정).
     금액 = 보통주 자기주식 × 보통주 종가 + 우선주 자기주식 × 우선주 평균가. 바꾼 종목에는 treasury(주식수)·mktcap_listed(원래 값).
-    기간 말 뒤 상장주식수가 줄었으면(자기주식 소각 등) 준 만큼 자기주식에서 빼 두 번 빼지 않게 한다.
-    자기주식 현황이 없거나(미공시) 못 받은 종목은 그대로 둔다."""
+    그 보고서에 자기주식 수가 없으면(1·3분기 보고서는 안 적는 회사가 많음) 1년 안의 앞 보고서 수를 쓴다 (treasury_day = 그 기준일).
+    기준일 뒤의 병합·분할·소각은 KRX 월말 상장주식수·주가로 반영한다 (kr_share_changes).
+    끝내 없거나(미공시) 못 받은 종목은 그대로 둔다 (treasury_day 빈칸).
+    unlisted_pref: 상장 안 된 우선주 수. 시가총액에 안 들어 있어 페이지에 표시만 한다."""
     corps = _corp_codes_by_stock()
-    year, q = (int(period[:4]), int(period[-1])) if "Q" in str(period) else (int(period), 4)
     key = "기간" if "Q" in str(period) else "연도"
-    issued = {r["종목코드"]: int(float(r["발행주식수"])) for r in rows if str(r[key]) == str(period) and r["발행주식수"]}
     dart = DartClient(os.getenv("DART_API_KEY", ""), cache_dir=DATA_DIR / "cache/dart_single")
+    krx = KrxClient(os.getenv("KRX_API_KEY", ""), cache_dir=DATA_DIR / "cache/krx")
+    price_day = f"{bas_dd[:4]}-{bas_dd[4:6]}-{bas_dd[6:]}"
     for m in market.values():  # 결과 CSV 열이 첫 행 기준이라 모든 종목에 넣음 (안 뺀 종목은 빈칸)
-        m["treasury"], m["mktcap_listed"] = None, m["mktcap"]
-    adjusted, missing, failed = 0, 0, []
-    for code in issued:
+        m["treasury"], m["mktcap_listed"], m["treasury_day"], m["unlisted_pref"] = None, m["mktcap"], None, None
+    months = {}  # 월말 → market_data
+    last = {r["종목코드"]: r["재무기준일"] for r in rows if str(r[key]) == str(period)}
+    reports = {code: [] for code in last}  # 종목코드 → 그 기간까지의 보고서 (재무 기준일 순, 1년 안)
+    for r in sorted(_load_csv(DATA_DIR / "analysis/dart/batch_상장사_분기.csv"), key=lambda r: r["재무기준일"]):
+        end = last.get(r["종목코드"])
+        if end and r["재무기준일"] <= end and int(end[:4]) * 12 + int(end[5:7]) - int(r["재무기준일"][:4]) * 12 - int(r["재무기준일"][5:7]) < 12:
+            reports[r["종목코드"]].append(r)
+
+    def snapshots(code, day):
+        """기준일(그 달 말) ~ 주가 기준일의 월말 상장주식수·종가. 우선주는 빼고 센다."""
+        out, d = [], _month_end(day)
+        while d.isoformat() < price_day:
+            if d not in months:
+                months[d] = krx.market_data(d)[1]
+            if code in months[d]:
+                out.append(months[d][code])
+            d = _month_end((d + timedelta(days=1)).isoformat())
+        return [{"shares": s["shares"] - s["pref_shares"], "close": s["close"], "pref": s["pref_shares"]} for s in out]
+
+    adjusted, older, missing, failed, changed = 0, 0, 0, [], []
+    for r in rows:
+        code = r["종목코드"]
         m = market.get(code)
-        if not m or code not in corps:
+        if str(r[key]) != str(period) or not m or code not in corps:
             continue
+        end, day = None, r["재무기준일"]
         try:
-            reprt = analysis.DART_REPORT_CODE[q]
-            end = analysis.dart_treasury_end(dart.share_counts(corps[code], str(year), reprt),
-                                             dart.treasury_stock(corps[code], str(year), reprt))
+            for back, old in enumerate(reports[code][-4:][::-1]):  # 그 보고서 → 앞 보고서 3개까지 (1년 안)
+                y, rep = old["보고서"].split("-")
+                counts = dart.share_counts(corps[code], y, rep)
+                held = dart.treasury_stock(corps[code], y, rep)
+                end = analysis.dart_treasury_end(counts, held)
+                if end is not None:
+                    day = next((x["stlm_dt"] for x in [*counts, *held] if x.get("stlm_dt")), old["재무기준일"])
+                    break
         except RuntimeError as e:
             failed.append((code, str(e)[:60]))
             continue
         if end is None:
             missing += 1
             continue
-        retired = max(issued[code] - m["shares"], 0)  # 기간 말 뒤 줄어든 상장주식수
-        common = max(end["보통주"] - retired, 0)
-        pref = max(end["우선주"] - max(retired - end["보통주"], 0), 0) if m["pref_shares"] else 0
+        issued_pref = sum(analysis._num(x["istc_totqy"]) or 0 for x in counts
+                          if x["se"] not in ("합계", "비고") and not analysis.dart_is_common(x["se"]))
+        m["treasury_day"], m["unlisted_pref"] = day, max(issued_pref - m["pref_shares"], 0)
+        older += back > 0
+        if end["보통주"] + end["우선주"] == 0:
+            continue
+        past = snapshots(code, day) + [{"shares": m["shares"] - m["pref_shares"], "close": m["close"], "pref": m["pref_shares"]}]
+        common, note = kr_share_changes(past, end["보통주"])
+        if note:
+            changed.append(f"{r['회사명']} {note}")
+        pref = max(end["우선주"] - max(past[0]["pref"] - m["pref_shares"], 0), 0) if m["pref_shares"] else 0
+        common = round(common)
         if common + pref == 0 or common + pref >= m["shares"]:
             continue
         pref_price = m["pref_mktcap"] / m["pref_shares"] if m["pref_shares"] else 0
-        m["mktcap_listed"] = m["mktcap"]
         m["treasury"] = common + pref
         m["mktcap"] = round(m["mktcap"] - common * m["close"] - pref * pref_price)
         m["shares"] -= common + pref
         adjusted += 1
-    print(f"자기주식 차감 {adjusted}종목 (자기주식 현황 미공시 {missing}"
+    print(f"자기주식 차감 {adjusted}종목 (앞 보고서 수를 쓴 종목 {older}, 자기주식 현황 미공시 {missing}"
           + (f", 못 받음 {len(failed)}: {failed[0][1]}" if failed else "") + ")", flush=True)
+    print(f"  자기주식에 병합·분할 반영 {len(changed)}종목: " + " / ".join(changed), flush=True)
 
 
 # 값 없이 쓰는 옵션. 나머지 --옵션은 다음 인자가 값
@@ -1891,7 +1959,7 @@ QUARTER_ENDS ={1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
 
 
 def fill_krx_shares(results: dict, corps: dict, start: int, end: int) -> None:
-    """각 분기말(휴장이면 직전 거래일) KRX 상장주식수를 DART 결과의 발행주식수로 채운다."""
+    """각 분기말(휴장이면 직전 거래일) KRX 상장주식수를 DART 결과의 발행주식수로 채운다. 연간은 재무 기준일이 든 분기말."""
     krx = KrxClient(os.getenv("KRX_API_KEY", ""), cache_dir=DATA_DIR / "cache/krx")
     today = date.today()
     for year in range(start, end + 1):
@@ -1904,8 +1972,10 @@ def fill_krx_shares(results: dict, corps: dict, start: int, end: int) -> None:
                 value = shares.get(corps[corp_code]["stock_code"])
                 if (year, q) in quarters:
                     quarters[(year, q)]["shares"] = value
-                if q == 4 and year in annual:
-                    annual[year]["shares"] = value
+                for y, rec in annual.items():
+                    end = rec.get("bs_end") or f"{y}-12-31"
+                    if (int(end[:4]), (int(end[5:7]) + 2) // 3) == (year, q):
+                        rec["shares"] = value
         print(f"{year} KRX 상장주식수 완료", flush=True)
 
 
@@ -1987,14 +2057,15 @@ def analyze_dart_batch(dart: DartClient, start: int, end: int, buyback_years: li
     """종목코드가 있는 회사 전체의 유동자산·총부채·순이익을 통합 CSV로 저장."""
     corps = {c["corp_code"]: c for c in _listed_corps(dart)}
     print(f"대상 회사: {len(corps)}", flush=True)
+    fx = usd_fx()
+
+    def to_krw(currency, day):
+        unit, won = fx(currency, day), fx("KRW", day)
+        return unit / won if unit and won else None
+
     results = analysis.dart_multi_records(dart, list(corps), start, end,
                                          progress=lambda msg: print(msg, flush=True),
-                                         cache_dir=DATA_DIR / "cache/dart_multi")
-    if os.getenv("KRX_API_KEY"):
-        fill_krx_shares(results, corps, start, end)
-    else:
-        print("KRX_API_KEY가 없어 발행주식수는 비워 둡니다")
-
+                                         cache_dir=DATA_DIR / "cache/dart_multi", to_krw=to_krw)
     if buyback_years:
         cached = DartClient(dart.api_key, cache_dir=DATA_DIR / "cache/dart_single")
         analysis.fill_dart_annual_buyback(cached, results, buyback_years,
@@ -2003,6 +2074,15 @@ def analyze_dart_batch(dart: DartClient, start: int, end: int, buyback_years: li
         cached = DartClient(dart.api_key, cache_dir=DATA_DIR / "cache/dart_single")
         analysis.fill_dart_quarterly_buyback(cached, results, quarterly_buyback_years,
                                              progress=lambda msg: print(msg, flush=True))
+    for corp_code, (quarters, annual) in results.items():
+        for rec in [*quarters.values(), *annual.values()]:  # 외화로 적은 자사주매입 금액도 원화로 (분기 값을 계산한 뒤)
+            if rec["krw"] != 1 and rec["buyback"] is not None:
+                rec["buyback"] = round(rec["buyback"] * rec["krw"]) if rec["krw"] else None
+        results[corp_code] = (analysis.dart_calendar_quarters(quarters), annual)
+    if os.getenv("KRX_API_KEY"):
+        fill_krx_shares(results, corps, start, end)
+    else:
+        print("KRX_API_KEY가 없어 발행주식수는 비워 둡니다")
 
     q_all, a_all = [], []
     for corp_code, (quarters, annual) in sorted(results.items(), key=lambda x: corps[x[0]]["stock_code"]):

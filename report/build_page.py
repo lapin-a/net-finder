@@ -80,6 +80,23 @@ def kr_volume(price_date: str) -> dict:
     return {code: v / days for code, v in total.items()} if days else {}
 
 
+def kr_halted(price_date: str) -> dict:
+    """주가 기준일에 거래량이 0인 종목 → 마지막으로 거래된 날 (최근 3개월 안에 없으면 '3개월 넘은')."""
+    krx = KrxClient(os.getenv("KRX_API_KEY", ""), cache_dir=ROOT / "data/cache/krx")
+    day = end = date(int(price_date[:4]), int(price_date[4:6]), int(price_date[6:]))
+    out, left = {}, None
+    while day > end - timedelta(days=MONTHS * 30) and (left is None or left):
+        rows = [r for m in ("KOSPI", "KOSDAQ", "KONEX") for r in krx.daily(m, day.strftime("%Y%m%d"))] if day.weekday() < 5 else []
+        traded = {r["ISU_CD"] for r in rows if num(r["ACC_TRDVOL"])}
+        if left is None:
+            left = {r["ISU_CD"] for r in rows} - traded
+        else:
+            out |= {c: day.isoformat() for c in left & traded}
+            left -= traded
+        day -= timedelta(days=1)
+    return {**out, **{c: "3개월 넘은" for c in left or ()}}
+
+
 def us_volume(month: str) -> dict:
     """티커 → 그 달까지 최근 3개월 하루 평균 거래대금(달러). 월봉 VWAP × 거래량의 합 ÷ (달 수 × 21거래일)."""
     y, m = int(month[:4]), int(month[5:7])
@@ -160,6 +177,20 @@ def kr_flags(r, history: dict, period: str, back: list[str]) -> list[str]:
     if listed and listed / num(r["순유동자산"]) > 2 / 3:  # 자기주식을 빼서 2/3 안으로 들어온 종목
         flags.append(f"자기주식 {num(r['자기주식']) / (num(r['자기주식']) + num(r['시가총액']) / num(r['종가'])):.0%} 빼고 통과 "
                      f"(포함 시 비율 {listed / num(r['순유동자산']):.2f})")
+    if (r.get("통화") or "KRW") != "KRW":
+        flags.append(f"{r['통화']} 재무를 기준일 환율로 원화로 바꿈")
+    day = r.get("재무기준일") or ""
+    if day and day[5:] != ("12-31" if "Q" not in period else {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"}[period[-1]]):
+        flags.append(f"재무 기준일 {day}")
+    shares = num(r["시가총액"]) / num(r["종가"])
+    if not r.get("자기주식_기준일"):
+        flags.append("자기주식 미확인: 안 뺌")
+    elif num(r["자기주식"]) and day and r["자기주식_기준일"] < day:
+        flags.append(f"자기주식은 {r['자기주식_기준일']} 수 (그 뒤 처분·소각 확인)")
+    if (num(r.get("상장안된우선주")) or 0) > 0.01 * shares:
+        flags.append(f"상장 안 된 우선주 {num(r['상장안된우선주']):,.0f}주: 시가총액에 안 들어감")
+    if r["종목코드"] in HALTED:
+        flags.append(f"거래 멈춤: {HALTED[r['종목코드']]} 가격으로 계산")
     if r["종목코드"] in NOTES:  # manual_notes.csv (한국은 종목코드)
         flags.append(NOTES[r["종목코드"]])
     return flags
@@ -315,7 +346,7 @@ us_month = max(r["월"] for r in load(A / "edgar/주가_월별.csv"))
 us_path = A / f"edgar/screen_{us_month}{screen_tag(RATIO_ONLY)}.csv"
 if not us_path.exists():
     sys.exit(f"{us_path} 가 없습니다 → 먼저 python main.py screen-edgar {us_month} {' '.join(RATIO_ONLY)}")
-kr_volume_now = kr_volume(price_day)
+kr_volume_now, HALTED = kr_volume(price_day), kr_halted(price_day)
 data = {
     "krq": {"label": f"한국 {kr_q[:4]}년 {kr_q[-1]}분기", "cur": "KRW", "asof": f"재무 {kr_q} · 주가 {fmt_day(price_day)}",
             "niLabel": "순이익(최근 4분기)", "rows": kr(load(kr_q_path), kr_volume_now, kr_history("분기"), kr_q)},

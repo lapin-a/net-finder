@@ -92,6 +92,13 @@ def _senior_claims(rec) -> dict:
             "우선주": rec.get("preferred"), "우선주_출처": rec.get("preferred_source"), "비지배지분": rec.get("minority")}
 
 
+def _dart_basis(rec) -> dict:
+    """DART 일괄 결과의 재무 기준일·보고서(사업연도-보고서코드)·원래 통화·원화 환율 열. 그 밖의 record는 빈 dict."""
+    if "bs_end" not in rec:
+        return {}
+    return {"재무기준일": rec["bs_end"], "보고서": rec["report"], "통화": rec["currency"], "환율": rec["krw"]}
+
+
 def _senior_total(rec) -> float:
     return (rec.get("preferred") or 0) + max(rec.get("minority") or 0, 0)
 
@@ -152,18 +159,24 @@ def dart_treasury_end(share_rows, treasury_rows=None) -> dict | None:
 
     주식의 총수 현황(share_rows)의 자기주식수(tesstk_co)를 먼저 쓴다. 자기주식 취득·처분 현황(treasury_rows)은
     표를 '-'로만 채운 회사가 많아(CJ대한통운 2026 반기: 표는 '-', 총수 현황은 287만 주) 총수 현황이 없을 때만 총계 행을 쓴다.
-    보통주가 아닌 종류(우선주·종류주)는 우선주로 합친다. 둘 다 없으면 None."""
+    보통주가 아닌 종류(우선주·종류주)는 우선주로 합친다. 둘 다 없거나 총계 행도 '-'뿐이면 None (0주인지 안 적은 것인지 모름)."""
     kinds = [r for r in share_rows or [] if r["se"] not in ("합계", "비고")]
     if any(_num(r["istc_totqy"]) for r in kinds):
         rows = [(r["se"], r["tesstk_co"]) for r in kinds]
     else:
         rows = [(r["stock_knd"], r["trmend_qy"]) for r in treasury_rows or [] if r["acqs_mth1"] == "총계"]
-        if not rows:
+        if not any(_num(qty) is not None for _, qty in rows):
             return None
     out = {"보통주": 0, "우선주": 0}
     for kind, qty in rows:
-        out["보통주" if kind == "보통주" else "우선주"] += _num(qty) or 0
+        out["보통주" if dart_is_common(kind) else "우선주"] += _num(qty) or 0
     return out
+
+
+def dart_is_common(kind: str) -> bool:
+    """주식 종류 이름이 보통주인지. '보통주식', '보통주(주1)', '의결권 있는 주식'처럼 적는 회사가 약 170곳."""
+    kind = re.sub(r"\s", "", kind or "")
+    return "우선" not in kind and "종류주" not in kind and ("보통" in kind or kind.startswith(("의결권있는", "의결권이있는")))
 
 
 DART_REPORT_CODE = {q: code for code, q in DART_REPORTS}  # 분기 → 보고서 코드
@@ -240,12 +253,65 @@ def _dart_report_settled(year: int, q: int, today: date | None = None) -> bool:
     return ((today or date.today()) - deadline).days > 30
 
 
+def _dart_end(rows) -> str | None:
+    """재무상태표 기준일 'YYYY-MM-DD' (다중회사 API의 thstrm_dt '2026.09.30 현재')."""
+    for r in rows:
+        if r.get("sj_div", "BS") == "BS" and (m := re.match(r"(\d{4})\.(\d\d)\.(\d\d)", (r.get("thstrm_dt") or "").strip())):
+            return "-".join(m.groups())
+    return None
+
+
+def _dart_prev(records: dict, year: int, q: int) -> dict:
+    """같은 회계연도의 직전 분기 기록 (없으면 빈 dict). DART 사업연도는 그 기간이 끝난 달력 연도라서
+    6월 결산의 3분기(2026-03)는 2026년, 그 앞 2분기(2025-12)는 2025년 → 재무 기준일이 3개월 앞인 것을 고른다."""
+    end = records[(year, q)].get("bs_end")
+    if not end:
+        return records.get((year, q - 1), {})
+    for y in (year, year - 1):
+        prev = records.get((y, q - 1), {})
+        if prev.get("bs_end") and 80 <= (date.fromisoformat(end) - date.fromisoformat(prev["bs_end"])).days <= 100:
+            return prev
+    return {}
+
+
+def _dart_fix_units(periods: dict) -> list[tuple]:
+    """회사가 보고서 단위를 잘못 적어 한 기간만 1,000배·100만 배 다른 금액을 고친다 (제자리 수정).
+    신영스팩11호 2025 사업보고서: '원'을 '천원'으로 적어 유동자산 22억이 2조 2천억.
+    유동자산과 부채총계가 바로 앞·뒤 기간(있는 것 모두)과 같은 배수(±2배)로 다를 때만. 반환: [((연도, 분기), 배수)]"""
+    fixed, keys = [], sorted(periods, key=lambda k: (periods[k]["bs_end"] or "", k))
+    for i, key in enumerate(keys):
+        v = periods[key]
+        near = [periods[keys[j]] for j in (i - 1, i + 1) if 0 <= j < len(keys) and periods[keys[j]]["currency"] == v["currency"]]
+        gaps = [v[k] / n[k] for n in near for k in ("current_assets", "total_liabilities") if (v[k] or 0) > 0 and (n[k] or 0) > 0]
+        if not near or len(gaps) < 2 * len(near):
+            continue
+        for unit in (1e3, 1e6, 1e-3, 1e-6):
+            if all(0.5 <= g / unit <= 2 for g in gaps):
+                for k in ("current_assets", "total_liabilities", "ni", "ni_ytd"):
+                    v[k] = None if v[k] is None else round(v[k] / unit)
+                fixed.append((key, unit))
+                break
+    return fixed
+
+
+def dart_calendar_quarters(quarters: dict) -> dict:
+    """회계연도 분기 → 재무 기준일이 든 달력 분기. 6월 결산 회사의 '2026년 3분기' 보고서는 2026-03-31 재무라서
+    다른 회사의 9월 말 재무와 한 기간에 섞이지 않게 한다. 자사주매입(회계연도 누적)을 채운 뒤에 부를 것."""
+    out = {}
+    for key, rec in sorted(quarters.items(), key=lambda x: (x[1].get("bs_end") or "", x[0])):
+        end = rec.get("bs_end")
+        out[(int(end[:4]), (int(end[5:7]) + 2) // 3) if end else key] = rec
+    return out
+
+
 def dart_multi_records(client, corp_codes: list[str], start_year: int, end_year: int,
-                       progress=print, cache_dir=None):
+                       progress=print, cache_dir=None, to_krw=None):
     """다중회사 주요계정 API로 유동자산·총부채·순이익만 수집 (100개 회사씩 한 번에).
 
     발행주식수·자사주매입은 이 API에 없으므로 비워 둔다.
     cache_dir를 주면 응답을 파일로 저장해 두고, 다시 실행할 때 이미 받은 것은 건너뛴다.
+    to_krw(통화, 'YYYY-MM-DD') → 1 단위의 원화 가치: 위안·달러 등으로 보고하는 회사(약 25곳)를 재무 기준일 환율로 원화로 바꾼다.
+    환율을 모르면 금액을 비운다 (원화로 잘못 견주지 않게).
     반환: {corp_code: (quarters, annual)}
     """
     def fetch(chunk, year, reprt_code, q):
@@ -288,24 +354,36 @@ def dart_multi_records(client, corp_codes: list[str], start_year: int, end_year:
                         "ni": ni_val,
                         "ni_ytd": ni_ytd,
                         "fs_div": fs_div,
+                        "currency": (ca or tl or rows[0]).get("currency") or "KRW",
+                        "bs_end": _dart_end([r for r in (ca, tl) if r] + rows),
+                        "report": f"{year}-{reprt_code}",
                     }
             progress(f"{year} {reprt_code} 완료 (회사 {len(raw)})")
 
     result = {}
     for corp, periods in raw.items():
         quarters, annual = {}, {}
+        for (year, q), unit in _dart_fix_units(periods):
+            progress(f"단위 고침 {corp} {year}년 {q}분기: 앞뒤 기간의 {unit:g}배")
         for (year, q), v in sorted(periods.items()):
             if q == 4:  # 사업보고서는 연간값 → 4분기 = 연간 - 3분기 누적
-                net_income = _sub(v["ni"], periods.get((year, 3), {}).get("ni_ytd"))
+                third = _dart_prev(periods, year, 4)
+                net_income = _sub(v["ni"], third.get("ni_ytd")) if third.get("currency") == v["currency"] else None
             else:
                 net_income = v["ni"]
-            rec = {"year": year, "q": q, "current_assets": v["current_assets"],
-                   "total_liabilities": v["total_liabilities"], "shares": None,
-                   "net_income": net_income, "buyback": None,
-                   "buyback_shares": None, "buyback_shares_ytd": None}
+            krw = 1 if v["currency"] == "KRW" else to_krw and v["bs_end"] and to_krw(v["currency"], v["bs_end"])
+
+            def won(x):
+                return x if krw == 1 or x is None else round(x * krw) if krw else None
+
+            rec = {"year": year, "q": q, "current_assets": won(v["current_assets"]),
+                   "total_liabilities": won(v["total_liabilities"]), "shares": None,
+                   "net_income": won(net_income), "buyback": None,
+                   "buyback_shares": None, "buyback_shares_ytd": None,
+                   "bs_end": v["bs_end"], "report": v["report"], "currency": v["currency"], "krw": krw}
             quarters[(year, q)] = rec
             if q == 4:
-                annual[year] = {**rec, "net_income": v["ni"], "fs_div": v["fs_div"]}
+                annual[year] = {**rec, "net_income": won(v["ni"]), "fs_div": v["fs_div"]}
         result[corp] = (quarters, annual)
     return result
 
@@ -386,7 +464,7 @@ def _dart_quarter_values(results: dict) -> None:
                 a = annual.get(year, {})
                 rec["buyback_ytd"], rec["buyback_shares_ytd"] = a.get("buyback"), a.get("buyback_shares")
         for (year, q), rec in quarters.items():
-            prev = quarters.get((year, q - 1), {}) if q > 1 else {}
+            prev = _dart_prev(quarters, year, q) if q > 1 else {}
             for ytd_key, key in (("buyback_ytd", "buyback"), ("buyback_shares_ytd", "buyback_shares")):
                 cur = rec.get(ytd_key)
                 rec[key] = cur if q == 1 or cur is None else _sub(cur, prev.get(ytd_key))
@@ -1007,7 +1085,7 @@ def quarterly_table(quarters: dict) -> list[dict]:
         row["자사주매입주식수(연초누적)"] = rec.get("buyback_shares_ytd")
         row["자사주매입주식수_전년동기대비(%)"] = _growth(
             rec.get("buyback_shares_ytd"), quarters.get((year - 1, q), {}).get("buyback_shares_ytd"))
-        rows.append(row)
+        rows.append(row | _dart_basis(rec))
     return rows
 
 
@@ -1031,7 +1109,7 @@ def annual_table(annual: dict) -> list[dict]:
         row["자사주매입주식수"] = rec.get("buyback_shares")
         row["자사주매입주식수_전년대비(%)"] = _growth(
             rec.get("buyback_shares"), annual.get(year - 1, {}).get("buyback_shares"))
-        rows.append(row)
+        rows.append(row | _dart_basis(rec))
     return rows
 
 
@@ -1089,7 +1167,9 @@ def screen_net_net(rows: list[dict], period, market: dict[str, dict], max_ratio:
         passed.append({
             "종목코드": code, "회사명": r["회사명"], ("기간" if quarterly else "연도"): period,
             "종가": m["close"], "시가총액": m["mktcap"],
-            **({"자기주식": m["treasury"], "시가총액(자기주식포함)": m["mktcap_listed"]} if "treasury" in m else {}),
+            **({"자기주식": m["treasury"], "시가총액(자기주식포함)": m["mktcap_listed"], "자기주식_기준일": m["treasury_day"],
+                "상장안된우선주": m["unlisted_pref"]} if "treasury" in m else {}),
+            **({"재무기준일": r["재무기준일"], "통화": r["통화"]} if "재무기준일" in r else {}),
             "유동자산": ca, "총부채": tl, **({"총부채_출처": r.get("총부채_출처") or ""} if "총부채_출처" in r else {}),
             **({"우선주": preferred, "우선주_출처": r.get("우선주_출처", ""), "비지배지분": minority} if "우선주" in r else {}),
             "순유동자산": ncav,
