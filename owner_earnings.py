@@ -40,11 +40,11 @@ def growth(values: list[float | None]) -> float | None:
     return (sum(values[3:]) / sum(values[:3])) ** (1 / 3) - 1
 
 
-def last_in_a_row(rows: list[dict]) -> list[dict]:
-    """최근 결산일부터 거꾸로, 1년씩 빠짐없이 이어진 행 (최대 6개)."""
+def last_in_a_row(rows: list[dict], most: int = 6) -> list[dict]:
+    """최근 결산일부터 거꾸로, 1년씩 빠짐없이 이어진 행 (최대 most개)."""
     rows = sorted(rows, key=lambda r: r["결산일"])
     start = len(rows) - 1
-    while start > 0 and len(rows) - start < 6:
+    while start > 0 and len(rows) - start < most:
         days = (date.fromisoformat(rows[start]["결산일"]) - date.fromisoformat(rows[start - 1]["결산일"])).days
         if not 350 <= days <= 380:
             break

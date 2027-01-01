@@ -7,6 +7,9 @@
 미국: 주가 파일의 최신 월 screen-edgar 결과(--no-profit --no-buyback 파일)를 읽는다. 없으면 먼저 그 명령을 실행하라고 알린다.
 일본: J-Quants로 받을 수 있는 최신 거래일(Free는 12주 전) 주가로 screen-edinet을 돌린다 (회사별 최신 연간·반기 재무상태표).
 미국에서 주식수·주가가 의심되는 종목은 지우지 않고 '확인 전' 칸으로 따로 보여 준다 (report/hold.py, manual_hold.csv).
+한국 탭에는 지난번 보관본과 견준 새로 들어온·빠진 종목 (report/history.py).
+순유동자산 전년 대비(yoy): 같은 표의 1년 전 결산(±20일) 값과 견준 증감률. 1년 전이 0 이하면 yoyNeg. 한국은 비지배지분을 빼기 전 값,
+  해외 기업은 환율 영향을 빼려고 보고 통화로 되돌려 비교.
 결과를 report/template.html에 넣는다.
 거래대금: 주가 기준일까지 최근 3개월 하루 평균 (한국 KRX 일별 거래대금, 미국 Alpaca 월봉 VWAP × 거래량 ÷ 거래일,
 일본 J-Quants 일봉 거래대금).
@@ -26,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 from dotenv import load_dotenv  # noqa: E402
 
 from collectors import JQuantsClient, KrxClient  # noqa: E402
+import history  # noqa: E402  (같은 폴더)
 from hold import us_hold  # noqa: E402  (같은 폴더)
 from main import kr_minority, screen_dart, screen_edinet, screen_tag, us_kinds  # noqa: E402
 
@@ -100,6 +104,49 @@ def kr_history(kind: str) -> dict:
     return out
 
 
+def yoy(now: float | None, before: float | None) -> dict:
+    """순유동자산의 전년 대비 증감률. 1년 전이 0 이하면 비율이 뜻이 없어 yoyNeg만."""
+    if now is None or before is None:
+        return {"yoy": None}
+    return {"yoy": None, "yoyNeg": True} if before <= 0 else {"yoy": round(now / before - 1, 3)}
+
+
+def year_ago(rows: dict, end: str):
+    """{결산일: 값}에서 end의 1년 전(±20일) 값."""
+    target = date.fromisoformat(end) - timedelta(days=365)
+    near = [(abs((date.fromisoformat(d) - target).days), d) for d in rows]
+    return rows[min(near)[1]] if near and min(near)[0] <= 20 else None
+
+
+def us_net(tickers: set) -> dict:
+    """(티커, 해외인지) → {종료일: (통화, 순유동자산)}. 해외는 보고 통화 금액."""
+    out = {}
+    for name in ("분기", "해외_분기"):
+        path = A / f"edgar/{name}.csv"
+        for r in load(path) if path.exists() else []:
+            ca, tl, fx = num(r["유동자산"]), num(r["총부채"]), num(r.get("환율")) or 1
+            if r["티커"] in tickers and ca is not None and tl is not None and r["종료일"]:
+                net = ca - tl - (num(r["우선주"]) or 0) - max(num(r["비지배지분"]) or 0, 0)
+                out.setdefault((r["티커"], name == "해외_분기"), {})[r["종료일"]] = (r.get("통화") or "USD", net / fx)
+    return out
+
+
+def us_yoy(r: dict, nets: dict) -> dict:
+    rows = nets.get((r["티커"], bool(r.get("해외"))), {})
+    now, before = rows.get(r["종료일"]), year_ago(rows, r["종료일"])
+    return yoy(now[1], before[1]) if now and before and now[0] == before[0] else {"yoy": None}
+
+
+def jp_net(codes: set) -> dict:
+    out = {}
+    for kind in ("연간", "반기"):
+        for r in load(A / f"edinet/{kind}.csv"):
+            ca, tl = num(r["유동자산"]), num(r["총부채"])
+            if r["종목코드"] in codes and ca is not None and tl is not None:  # 반기는 우선주를 몰라 세 탭 모두 같은 식으로: 우선주는 빼지 않음
+                out.setdefault(r["종목코드"], {})[r["결산일"]] = ca - tl - max(num(r["비지배지분"]) or 0, 0)
+    return out
+
+
 def kr_flags(r, history: dict, period: str, back: list[str]) -> list[str]:
     flags = []  # 비지배지분 표시는 페이지에서 '비지배지분 빼기' 상태에 따라 붙임 (template.html)
     prev = [v for p, v in history.get(r["종목코드"], {}).items() if p in back]
@@ -139,7 +186,9 @@ def _kr_rows(rows, volume, history, period):
         back = [f"{(y * 4 + q - 1 - k) // 4}Q{(y * 4 + q - 1 - k) % 4 + 1}" for k in range(1, 5)]
     else:  # 직전 3년
         back = [str(int(period) - k) for k in range(1, 4)]
+    last_year = f"{int(period[:4]) - 1}{period[4:]}"  # 2026Q3 → 2025Q3, 2025 → 2024
     return [{
+        **yoy(history.get(r["종목코드"], {}).get(period), history.get(r["종목코드"], {}).get(last_year)),
         "code": r["종목코드"], "name": r["회사명"],
         "ratio": num(r["시총÷순유동자산"]), "price": num(r["종가"]),
         "ncavps": num(r["주당순유동자산"]), "mcap": num(r["시가총액"]), "ncav": num(r["순유동자산"]),
@@ -154,6 +203,7 @@ def us(rows, volume, month):
     for p in load(A / "edgar/주가_월별.csv"):
         if p["티커"] in tickers:
             prices.setdefault(p["티커"], {})[p["월"]] = p
+    nets = us_net(tickers)
     manual = {m["티커"]: m for m in load(ROOT / "manual_hold.csv")}
     out = []
     for r in rows:
@@ -199,6 +249,7 @@ def us(rows, volume, month):
             "ncavps": num(r["주당순유동자산"]), "mcap": mcap, "ncav": num(r["순유동자산"]),
             "ni": num(r["순이익"]), "status": r.get("순이익상태_3년", ""), "flags": flags,
             "vol": round(volume.get(r["티커"], 0)), "kind": kinds.get(r["CIK"], ""), "foreign": foreign,
+            **us_yoy(r, nets),
             "hold": us_hold(r, month, prices.get(r["티커"], {}), manual),
             "shares": num(r["발행주식수"]), "sharesAsof": r["발행주식수_기준일"] or r["종료일"],
         })
@@ -224,7 +275,7 @@ def jp_volume(jq, price_day: date) -> dict:
 
 
 def jp(rows, volume, sectors, price_day: date):
-    out = []
+    out, nets = [], jp_net({r["종목코드"] for r in rows})
     for r in rows:
         flags = []
         age = (price_day - date.fromisoformat(r["결산일"])).days
@@ -245,6 +296,7 @@ def jp(rows, volume, sectors, price_day: date):
             "ncavps": num(r["주당순유동자산"]), "mcap": num(r["시가총액"]), "ncav": num(r["순유동자산"]),
             "ni": num(r["순이익"]), "status": r.get("순이익상태", ""), "flags": flags,
             "vol": round(volume.get(r["종목코드"], 0)), "kind": "",
+            **yoy(nets.get(r["종목코드"], {}).get(r["결산일"]), year_ago(nets.get(r["종목코드"], {}), r["결산일"])),
         })
     return out
 
@@ -273,6 +325,17 @@ data = {
            "asof": f"주가 {us_month} 말 · 회사별 최신 분기 재무 (해외 기업은 최신 20-F·40-F·6-K)",
            "niLabel": "순이익(최근 4분기)", "rows": us(load(us_path), us_volume(us_month), us_month)},
 }
+try:  # 변화표는 못 만들어도 목록은 만든다
+    last = history.previous(date.today().isoformat())
+    for key in ("krq", "kry") if last else ():
+        day = re.search(r"주가 (\d{4}-\d\d-\d\d)", last[1][key]["asof"])[1]
+        moved = history.changes(last[1][key], data[key], krx.market_data(date.fromisoformat(day))[1],
+                                krx.market_data(date.fromisoformat(fmt_day(price_day)))[1])
+        data[key]["changes"] = {"since": last[0], "priceFrom": day, "priceTo": fmt_day(price_day), **moved}
+        print(f"{data[key]['label']} 변화 ({last[0]} 보관본과 비교): 새로 {len(moved['in'])} · 빠짐 {len(moved['out'])}", flush=True)
+except Exception:  # noqa: BLE001 — 원인은 traceback으로 남김
+    traceback.print_exc()
+    print("한국 변화표 건너뜀", flush=True)
 notes = ["이번 주 데이터 갱신에 실패해 지난 재무 자료로 만든 목록입니다."] if "--data-failed" in sys.argv[1:] else []
 try:  # 일본은 어떤 오류든(J-Quants 키 없음·API 오류·CSV 열 누락 등) 건너뛰고 한국·미국 탭만 만든다
     jq = JQuantsClient(os.getenv("JQUANTS_API_KEY", ""), cache_dir=ROOT / "data/cache/jquants")

@@ -20,7 +20,9 @@
 시작 전에 data/analysis를 data/backup_weekly로 복사하고, 데이터 단계가 하나라도 실패하면 거기서 멈추고 백업으로 되돌린 뒤
 (예전 재무 + 새 주가로) 페이지를 만들어 올린다. 페이지에도 그렇게 적는다.
 올리기 전에 report/publish_check.py(핵심 검사 5개)를 돌려 하나라도 실패하면 올리지 않는다. 일요일 10:00 예약도 올리기 직전에 같은 검사를 다시 한다.
-checks.py(회귀 검사) 결과는 로그에 남기기만 한다 (실패해도 올리기는 함).
+checks.py(회귀 검사)와 test_calc.py(계산 시험) 결과는 로그에 남기기만 한다 (실패해도 올리기는 함).
+게시 검사를 통과한 표는 data/history에 날짜별로 보관하고(다음 주 변화표의 비교 대상, --no-data로 돌릴 때는 보관 안 함),
+J-Quants 자료는 Drive에 복사한다. 이 둘은 실패해도 로그만 남긴다.
 """
 import os
 import shutil
@@ -28,6 +30,9 @@ import subprocess
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+import history
+from publish_check import page_part
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -133,9 +138,17 @@ def main(args: list[str]) -> int:
         gate_ok, _ = run("publish_check", py("report/publish_check.py", "--in-run"), timeout=1800)
         if not gate_ok:
             log("게시 검사 실패 (weekly_publish_check.log) → 올리지 않음")
+        elif "--no-data" not in args:
+            try:
+                log(f"보관 {history.save(page_part('DATA'), date.today().isoformat())}")
+            except Exception as e:  # noqa: BLE001 — 보관 실패가 올리기를 막지 않게
+                log(f"보관 실패: {type(e).__name__}: {str(e)[:150]}")
         checks_ok, _ = run("checks", py("checks.py"), timeout=1800)
         if not checks_ok:
             log("checks.py 실패 항목 있음 (weekly_checks.log). 올리기는 이것 때문에 막지 않음")
+        run("test_calc", py("test_calc.py"), timeout=600)
+    if "--no-data" not in args:
+        run("backup_jquants", py("report/backup_jquants.py"), timeout=3600)
     published = gate_ok and ("--no-publish" in args or publish())
     log(f"===== 끝: 데이터 {'ok' if data_ok else '실패(되돌림)'} / 페이지 {'ok' if page_ok else '실패'} / "
         f"게시 검사 {'ok' if gate_ok else '실패'} / 올리기 {'막음' if not gate_ok else '건너뜀' if '--no-publish' in args else 'ok' if published else '실패'}")

@@ -201,6 +201,10 @@ python report/build_page.py   # → data/analysis/netnet_candidates.html
 공시에서 다른 주식수를 이미 찾은 종목은 `manual_hold.csv`에 적습니다. 계산에 쓰는 주식수 기준일이 `확인일` 이후로 바뀌면 저절로 풀립니다.
 본 목록에 남은 종목의 주식수가 모두 맞다고 확인된 것은 아닙니다.
 
+'순유동자산 전년비'는 1년 전 같은 시기 재무와 견준 증감률입니다. 한국 탭의 '지난번과 달라진 종목'은 `data/history`에 날짜별로 보관한
+지난 페이지와 견줘 새로 들어온·빠진 종목과 까닭을 보여 줍니다 (`report/history.py`, `weekly.py`가 매주 보관).
+일본 J-Quants 자료는 `report/backup_jquants.py`가 매주 Drive에 복사합니다 (무료 플랜은 2년이 지난 자료를 다시 받을 수 없음).
+
 ### 올리기 전 검사
 
 ```bash
@@ -220,6 +224,17 @@ python checks.py   # API 호출 없음. 실패가 있으면 종료 코드 1
 (CREG·CTNT·MI 수동 주식수, SMTK 전환 후 비율, FTFT·LHSW·WCT·EHTH·FBIO 탈락, UPC 단위 의심, TC ADS 비율),
 분할 배율(AAPL·NVDA·삼성전자), 우선주·총부채 출처, 한국 네 분기 순이익 합 ≈ 연간, 목록 페이지 종목 수, `manual_notes.csv` 형식을 확인합니다.
 새로 본문 확인한 종목이 생기면 `checks.py`에 한 줄 추가합니다.
+
+`python test_calc.py`는 답을 아는 작은 예제와 실제 사례(CISS·HAO 등)로 오너이익·내재가치·'확인 전'·변화표 계산을 시험합니다.
+
+### 내재가치 시험 계산 (미국 28곳)
+
+```bash
+python owner_earnings.py && python intrinsic_value.py   # → data/analysis/edgar/내재가치_시험_미국.csv
+```
+
+지난 10년 오너이익의 성장률(앞 3년 평균 → 뒤 3년 평균, 상한 없음)로 앞으로 10년을 예측합니다. 원하는 수익률(`REQUIRED_RETURN`)을 아직 정하지 않아
+내재가치와 판정은 빈칸입니다. 10년 뒤부터는 이익이 더 늘지 않는다고 봅니다 (10년째 오너이익 ÷ 수익률).
 
 ### 원본 데이터
 

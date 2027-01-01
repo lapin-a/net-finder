@@ -1,0 +1,175 @@
+"""계산 시험: 손으로 답을 아는 작은 예제와, 공시로 확인한 실제 사례(CISS·HAO 등). API 호출과 data 폴더 없이 돈다.
+
+    python test_calc.py   # 실패가 있으면 종료 코드 1
+
+오너이익·감가상각비·주식수 감소율(owner_earnings.py·cashflow.py), 10년 예측과 내재가치(intrinsic_value.py),
+미국 '확인 전' 고르기(report/hold.py), 한국 변화표(report/history.py), manual_shares.csv에 기준일보다 늦은 공시가 섞였는지.
+"""
+import csv
+import re
+import sys
+import tempfile
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "report"))
+import cashflow  # noqa: E402
+import history  # noqa: E402
+import intrinsic_value as iv  # noqa: E402
+import owner_earnings as oe  # noqa: E402
+from backup_jquants import backup  # noqa: E402
+from hold import us_hold  # noqa: E402
+
+failures = []
+
+
+def check(name, got, want):
+    ok = abs(got - want) < 1e-6 if isinstance(got, float) and isinstance(want, (int, float)) else got == want
+    print(f"{'ok  ' if ok else 'FAIL'} {name}{'' if ok else f' — 나온 값 {got!r}, 맞는 값 {want!r}'}")
+    if not ok:
+        failures.append(name)
+
+
+# ---------------------------------------------------------------- 오너이익
+
+def year(y, income=100e9, dep=20e9, capex=30e9, stock=0.0, unit="USD"):
+    text = lambda v: "" if v is None else str(v)  # noqa: E731
+    return {"결산일": f"{y}-12-31", "통화": unit, "순이익": text(income), "감가상각비": text(dep), "자본지출": text(capex), "주식보상비용": text(stock)}
+
+
+def shares(y, n, filed=None):
+    return {"start": f"{y}-01-01", "end": f"{y}-12-31", "val": n, "filed": filed or f"{y + 1}-02-15", "form": "10-K"}
+
+
+def bars(split_day=None, factor=1.0):
+    """2020~2026 매일 종가 10달러. split_day 전 값은 분할 반영 종가만 factor로 나눔."""
+    days = [(date(2020, 1, 2) + timedelta(days=k)).isoformat() for k in range(2540)]
+    return ([{"t": d, "c": 10.0} for d in days],
+            [{"t": d, "c": 10.0 / (factor if split_day and d < split_day else 1)} for d in days])
+
+
+raw, same = bars()
+six, count = [year(y) for y in range(2020, 2026)], [shares(y, 1e9) for y in range(2020, 2026)]
+r = oe.company("X", six, count, raw, same)
+check("오너이익 100 + 20 + 0 − 30 = 90", r["오너이익_십억달러"], 90.0)
+check("수익률 90 ÷ (10달러 × 10억 주) = 900%", r["오너이익수익률(%)"], 900.0)
+r = oe.company("X", [*six[:5], year(2025, stock=None)], count, raw, same)
+check("주식보상비용이 없으면 0으로 치지 않고 빈칸", (r["오너이익_십억달러"], r["위대한기업(%)"], r["평범한기업(%)"]), ("", "", ""))
+r = oe.company("X", six[1:], count[1:], raw, same)
+check("5년뿐이면 평범한 기업만 계산", (r["위대한기업(%)"], r["평범한기업(%)"]), ("", 900.0))
+# 10주 → 1주 병합 (2024-06-01): 병합 전 공시 100억 주 = 지금 10억 주 → 감소율 0
+merged_raw, merged_split = bars("2024-06-01", 0.1)
+r = oe.company("X", six, [shares(y, 1e10 if y < 2024 else 1e9) for y in range(2020, 2026)], merged_raw, merged_split)
+check("10:1 병합은 주식수 감소로 치지 않음", r["주식수감소율(%)"], 0.0)
+r = oe.company("X", six, [shares(y, 1e9 * 0.9 ** (y - 2020)) for y in range(2020, 2026)], raw, same)
+check("해마다 10%씩 줄면 감소율 10%", r["주식수감소율(%)"], 10.0)
+check("성장률: 앞 3년 평균 100 → 뒤 3년 평균 800, 3년이면 연 100%", oe.growth([100, 100, 100, 800, 800, 800]), 1.0)
+
+
+def depreciation(have, years=(2024,)):
+    entries = {"us-gaap|USD": {f"{y}-12-31": {t: [v, "a"] for t, v in {"NetIncomeLoss": 50, **have}.items()} for y in years}}
+    return cashflow.us_rows(entries)[-1].get("감가상각비")
+
+
+check("감가상각비 합계 30, 유형 20, 무형 10 → 30 (두 번 더하지 않음)",
+      depreciation({"DepreciationDepletionAndAmortization": 30, "Depreciation": 20, "AmortizationOfIntangibleAssets": 10}), 30)
+check("합계가 없으면 유형 20 + 무형 10", depreciation({"Depreciation": 20, "AmortizationOfIntangibleAssets": 10}), 30)
+check("합계 5가 무형자산 상각 10보다 작으면 빈칸",
+      depreciation({"DepreciationAndAmortization": 5, "AmortizationOfIntangibleAssets": 10}), None)
+
+# ---------------------------------------------------------------- 10년 예측·내재가치
+
+check("10년 성장률: 앞 3년 평균 100 → 뒤 3년 평균 12,800, 7년이면 연 100%", iv.growth([100] * 3 + [1] * 4 + [12800] * 3), 1.0)
+check("10년에서 하나라도 비면 계산 안 함", iv.growth([100] * 9 + [None]), None)
+check("9년뿐이면 계산 안 함", iv.growth([100] * 9), None)
+check("앞 3년 평균이 0 이하면 계산 안 함", iv.growth([-100, 50, 50] + [100] * 7), None)
+check("최근 해가 적자면 예측하지 않음 (100·100·100·200·200·−10)", iv.project(-10, 0.09), None)
+check("예측: 100이 연 10%씩 → 1년 뒤 110, 10년 뒤 259", [round(v) for v in iv.project(100, 0.1)][::9], [110, 259])
+check("수익률을 정하지 않으면 내재가치 없음", iv.value([100.0] * 10, None), None)
+check("성장 0%, 수익률 10%면 100 ÷ 0.1 = 1,000", round(iv.value([100.0] * 10, 0.1), 6), 1000.0)
+ten = [year(y) for y in range(2016, 2026)]
+r = iv.company("X", ten, 800e9)
+check("수익률이 없으면 예측만 채우고 판정은 빈칸", (r["예측_10년뒤_십억달러"], r["내재가치_십억달러"], r["시가총액<내재가치"]), (90.0, "", ""))
+r = iv.company("X", ten, 800e9, 0.1)
+check("수익률만 넣으면 계산됨: 90 ÷ 0.1 = 900 > 시가총액 800", (r["내재가치_십억달러"], r["시가총액<내재가치"]), (900.0, "예"))
+check("한 해가 빠지면 이어진 해만", iv.company("X", ten[:4] + ten[5:], 1e9)["10년성장률(%)"], "")
+
+# ---------------------------------------------------------------- 미국 '확인 전' (공시로 확인한 실제 사례)
+
+with open(ROOT / "manual_hold.csv", encoding="utf-8-sig") as f:
+    manual = {m["티커"]: m for m in csv.DictReader(f)}
+
+
+def held(t, base, ratio, mcap, split="", prices=None, known=None):
+    row = {"티커": t, "종료일": base, "발행주식수_기준일": base, "시총÷순유동자산": ratio, "시가총액": mcap, "분할보정": split}
+    return us_hold(row, "2026-11", prices or {}, manual if known is None else known)
+
+
+check("CISS: 24주로 계산된 값(공시 115만 주)은 확인 전", bool(held("CISS", "2025-12-31", "0.0", "33")), True)
+check("HAO: 5,556주로 계산된 값(공시 64만 주)은 확인 전", bool(held("HAO", "2026-06-30", "0.001", "80000")), True)
+check("CISS·HAO는 직접 적은 목록이 없어도 걸림",
+      (bool(held("CISS", "2025-12-31", "0.0", "33", known={})), bool(held("HAO", "2026-06-30", "0.001", "80000", known={}))), (True, True))
+check("EJH: 조건에는 안 걸리지만 직접 적은 목록으로 확인 전",
+      (held("EJH", "2026-06-30", "0.011", "1200000", known={}), bool(held("EJH", "2026-06-30", "0.011", "1200000"))), ([], True))
+check("확인일 뒤의 주식수를 쓰면 풀림", held("EJH", "2026-11-30", "0.26", "30000000"), [])
+month = lambda c, v=100: {"종가(분할반영)": str(c), "거래량": str(v)}  # noqa: E731
+fell = {"2026-06": month(10), "2026-11": month(3)}
+check("병합 뒤 주가가 1/3 아래면 확인 전, 병합이 없으면 아님",
+      (bool(held("X", "2026-06-30", "0.3", "5e6", "2026-06-30 이후 병합 반영: 주식수 ×0.05", fell)), held("X", "2026-06-30", "0.3", "5e6", "", fell)),
+      (True, []))
+still = {m: month(1, 0) for m in ("2026-09", "2026-10", "2026-11")}
+check("석 달 거래량 0이면 확인 전", bool(held("X", "2026-06-30", "0.3", "5e6", "", still)), True)
+
+# ---------------------------------------------------------------- manual_shares.csv: 기준일 뒤에 나온 공시
+
+LATE = {"FTFT"}  # 이미 아는 것: 10/8 공시를 기준일 9/30으로 적어 2026-09 목록에 미래 자료가 들어감
+late = set()
+with open(ROOT / "manual_shares.csv", encoding="utf-8-sig") as f:
+    for m in csv.DictReader(f):
+        filed = re.search(r"\d{4}-\d\d-\d\d", m["출처"])
+        if filed and filed[0][:7] > m["기준일"][:7] and m["발행주식수"]:
+            late.add(m["티커"])
+check("수동 주식수의 공시 월이 기준일 월보다 늦은 곳은 이미 아는 FTFT뿐", sorted(late - LATE), [])
+
+# ---------------------------------------------------------------- 한국 변화표·백업
+
+
+def kr(code, mcap, ncav, nci=0):
+    return {"code": code, "name": code, "mcap": mcap, "ncav": ncav, "nci": nci, "ncavAdj": ncav - nci}
+
+
+def tab(*rows, label="한국 2026년 3분기"):
+    return {"label": label, "rows": list(rows)}
+
+
+krx = lambda **k: {c: {"mktcap": m, "shares": s} for c, (m, s) in k.items()}  # noqa: E731
+move = history.changes(tab(kr("A", 60, 100), kr("B", 60, 100), kr("C", 60, 100), kr("D", 60, 100), kr("N", 60, 100, 50)),
+                       tab(kr("A", 61, 100), kr("E", 60, 100), kr("F", 60, 100), kr("N", 60, 100)),
+                       krx(A=(60, 1), B=(60, 1), C=(60, 1), D=(60, 1), E=(80, 1), F=(60, 1), N=(60, 1)),
+                       krx(A=(61, 1), B=(90, 2), C=(60, 1), E=(60, 1), F=(60, 1), N=(60, 1)))
+why = {r["code"]: r["why"] for r in move["in"] + move["out"]}
+check("변화표: 새로 E·F·N, 빠짐 B·C·D (비지배지분을 빼면 2/3을 넘던 N은 지난번 목록에 없던 것)",
+      (sorted(r["code"] for r in move["in"]), sorted(r["code"] for r in move["out"])), (["E", "F", "N"], ["B", "C", "D"]))
+check("까닭: 시가총액 / 재무 / 거래소에 없음",
+      (why["E"], why["B"], why["F"][:2], why["C"][:2], why["D"][:3]),
+      ("시가총액 -25%", "시가총액 +50% (상장주식수 +100%)", "재무", "재무", "거래소"))
+with tempfile.TemporaryDirectory() as t:
+    t = Path(t)
+    for day in ("2026-12-27", "2027-01-03"):
+        history.save({"day": day}, day, t)
+    check("보관본: 오늘보다 앞선 가장 최근 것과 비교", history.previous("2027-01-03", t), ("2026-12-27", {"day": "2026-12-27"}))
+    check("첫 주에는 비교할 것이 없음", history.previous("2026-12-27", t), None)
+    source, drive = t / "pc", t / "drive"
+    (source / "daily").mkdir(parents=True)
+    drive.mkdir()
+    (source / "daily/a.json").write_text("12345")
+    first, second = backup(source, drive)[:2], backup(source, drive)[:2]
+    (source / "daily/a.json").write_text("1")
+    third = backup(source, drive)
+    check("백업: 처음 1개, 다시 하면 0개, PC 파일이 작아지면 Drive 것을 지킴",
+          (first, second, third, (drive / "data/cache/jquants/daily/a.json").read_text()),
+          ((1, 5), (0, 0), (0, 0, [str(Path("daily/a.json"))]), "12345"))
+
+print(f"\n{'실패 ' + str(len(failures)) + '개' if failures else '모두 통과'}")
+sys.exit(1 if failures else 0)
