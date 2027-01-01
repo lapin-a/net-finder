@@ -4,6 +4,7 @@
 - manual_hold.csv: 공시에서 다른 주식수를 이미 찾은 종목. 계산에 쓴 주식수 기준일이 '확인일' 이후로 바뀌면 저절로 풀림
 - 비율 0.01 미만 / 시가총액 $1M 미만
 - 주식수 기준일 뒤 병합이 있었고, 분할·병합을 반영한 주가도 그 사이 1/3 아래로 떨어짐 (새 주식을 많이 찍었을 수 있음)
+- 우선주가 먼저 받는 금액을 공시에서 확인하지 못함 (manual_preferred.csv의 '확인전')
 - 최근 3개월 거래량이 모두 0 (멈춘 가격으로 계산한 비율)
 """
 LOW_RATIO, LOW_MCAP, PRICE_DROP = 0.01, 1e6, 1 / 3
@@ -33,6 +34,8 @@ def us_hold(r: dict, month: str, prices: dict, manual: dict) -> list[str]:
         if was and now and now / was < PRICE_DROP:
             fall = f"{1 - now / was:.0%}" if now / was > 0.01 else "99% 넘게"
             out.append(f"병합 뒤에도 주가 {fall} 하락: 새 주식 발행 확인")
+    if (r.get("우선주_메모") or "").startswith("확인 전: "):
+        out.append(r["우선주_메모"].removeprefix("확인 전: "))
     recent = [_num(prices[k]["거래량"]) for k in sorted(prices) if k <= month][-3:]
     if recent and not any(recent):
         out.append("최근 3개월 거래 없음: 멈춘 가격")

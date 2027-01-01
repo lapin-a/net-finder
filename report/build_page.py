@@ -250,6 +250,8 @@ def us(rows, volume, month):
                 flags.append("연속·대형 병합: 주식수 미확인")
         if r.get("우선주_출처") == "장부가":
             flags.append("우선주 장부가만")
+        if r.get("우선주_메모") and not r["우선주_메모"].startswith("확인 전"):
+            flags.append(r["우선주_메모"])
         if r.get("시가총액_계산", "").startswith("수동"):
             flags.append("공시 본문으로 확인한 주식수")
         elif r.get("시가총액_계산"):

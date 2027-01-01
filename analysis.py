@@ -776,7 +776,9 @@ def edgar_records(facts: dict):
 
 # ---------------------------------------------------------------- EDGAR 해외 기업 (20-F, 40-F, 6-K)
 
-FOREIGN_FORMS = {"20-F", "20-F/A", "40-F", "40-F/A", "6-K", "6-K/A", "10-K", "10-K/A", "10-Q", "10-Q/A"}
+# F-1·F-3(증권신고서)에만 새 반기 재무를 싣는 회사가 있다 (CGTL 2026-03, DXST 2026-04). F-4는 합병 상대 회사 재무가 섞일 수 있어 뺀다
+FOREIGN_FORMS = {"20-F", "20-F/A", "40-F", "40-F/A", "6-K", "6-K/A", "10-K", "10-K/A", "10-Q", "10-Q/A",
+                 "F-1", "F-1/A", "F-3", "F-3/A"}
 FOREIGN_ANNUAL_FORMS = {"20-F", "20-F/A", "40-F", "40-F/A", "10-K", "10-K/A"}
 # IFRS 회사의 항목 이름. us-gaap으로 내는 해외 회사는 EDGAR_TAGS를 그대로 쓴다
 IFRS_TAGS = {
@@ -1367,6 +1369,7 @@ def ads_ratio_from_title(title: str):
     """
     import html
     text = re.sub(r"\s+", " ", html.unescape(title)).strip()
+    text = re.sub(r"(?<=[a-z0-9])(?=Class )", " ", text)  # 'forty-eightClass A' (FENG: 48을 40으로 읽음)
     if not DEPOSITARY.search(text):
         return 1.0
     low = text.lower()
@@ -1413,6 +1416,66 @@ def xbrl_ads_ratio(xml_bytes: bytes, ticker: str) -> dict:
     ads = [t for t in titles.values() if DEPOSITARY.search(t)]
     title = (mine or ads or list(titles.values()) or [None])[0]
     return {"ratio": ads_ratio_from_title(title) if title else None, "title": title and re.sub(r"\s+", " ", title)}
+
+
+PREFERRED_LIQUIDATION_TAGS = {"TemporaryEquityLiquidationPreference", "PreferredStockLiquidationPreferenceValue"}
+PREFERRED_TEMPORARY_TAGS = {"TemporaryEquityCarryingAmountAttributableToParent",
+                            "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests"}
+PREFERRED_BOOK_TAGS = {"PreferredStockValue", "PreferredStockValueOutstanding"}
+PREFERRED_COUNT_TAGS = {"PreferredStockSharesOutstanding", "TemporaryEquitySharesOutstanding"}
+
+
+def xbrl_preferred(xml_bytes: bytes, period_end: str) -> dict | None:
+    """공시 XBRL에서 기간 말 우선주(임시자본 포함)의 금액. 그 기간 말 값이 하나도 없으면 None.
+
+    companyfacts에는 차원 없는 합계만 있어서, 종류별로만 적은 우선주가 빠진다 (JSPR 임시자본 $2.67억, TAOX 시리즈 D·E).
+    종류(ClassOfStockAxis)마다 청산가치와 장부가 중 큰 값을 더하고, 차원 없는 합계가 더 크면 그 값.
+    반환: {"amount": 금액, "unit": 통화, "shares": 금액이 주당 1도 안 되는(액면가만 적은) 종류의 주식수 합}
+    """
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml_bytes)
+    contexts, units = {}, {}
+    for c in root.iter(f"{XBRLI}context"):
+        dims = {m.get("dimension").split(":")[-1]: (m.text or "").strip().split(":")[-1] for m in c.iter(f"{XBRLDI}explicitMember")}
+        typed = any(True for _ in c.iter(f"{XBRLDI}typedMember"))
+        contexts[c.get("id")] = ((c.findtext(f"{XBRLI}period/{XBRLI}instant") or "").strip(), dims, typed)
+    for u in root.iter(f"{XBRLI}unit"):
+        measures = [(m.text or "").strip().split(":")[-1] for m in u.iter(f"{XBRLI}measure")]
+        units[u.get("id")] = measures[0] if len(measures) == 1 else None  # 주당 금액(나눗셈)은 None
+    found, counts, currency = {}, {}, None  # 종류 → {"청산"|"임시"|"장부": 금액}, 종류 → 주식수
+    for el in root:
+        if not isinstance(el.tag, str) or el.text is None:
+            continue
+        tag = el.tag.split("}")[-1]
+        kind = ("청산" if tag in PREFERRED_LIQUIDATION_TAGS else "임시" if tag in PREFERRED_TEMPORARY_TAGS
+                else "장부" if tag in PREFERRED_BOOK_TAGS else "수" if tag in PREFERRED_COUNT_TAGS else None)
+        end, dims, typed = contexts.get(el.get("contextRef"), (None, {}, True))
+        if not kind or end != period_end or typed or not set(dims) <= {"StatementClassOfStockAxis"}:
+            continue
+        unit = units.get(el.get("unitRef"))
+        try:
+            val = float(el.text.strip())
+        except ValueError:
+            continue
+        # 같은 종류를 SeriesHConvertiblePreferredStockMember, SeriesHPreferredStockMember처럼 달리 적는다
+        name = re.sub(r"Member$|Convertible|Redeemable|Preferred|Stock|Shares?", "", dims.get("StatementClassOfStockAxis", ""))
+        name = name if dims else None
+        if kind == "수":
+            if unit == "shares":
+                counts[name] = max(counts.get(name, 0), val)
+        elif unit and unit != "shares":
+            currency = unit
+            found.setdefault(name, {})[kind] = max(found.get(name, {}).get(kind, 0), val)
+    # 종류별 장부가만 있고 주식수가 없으면 그 회사가 가진 남의 우선주일 수 있다 (GXAI가 가진 Change 시리즈 E)
+    classes = {k: max(v.values()) for k, v in found.items() if k is not None and (set(v) != {"장부"} or counts.get(k))}
+    total = found.get(None, {})
+    amount = max(sum(classes.values()), total.get("청산", 0), total.get("임시", 0) + total.get("장부", 0))
+    if not found and not any(counts.values()):
+        return None
+    named = {k: n for k, n in counts.items() if k is not None}
+    tiny = (sum(n for k, n in named.items() if classes.get(k, 0) < n) if named and classes
+            else max(counts.values(), default=0) if amount < max(counts.values(), default=0) or not amount else 0)
+    return {"amount": amount, "unit": currency or "USD", "shares": tiny}
 
 
 def xbrl_convertible_preferred(xml_bytes: bytes, period_end: str) -> float | None:

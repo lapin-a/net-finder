@@ -133,6 +133,7 @@ def hold_errors(data: dict, manual_path: Path = ROOT / "manual_hold.csv") -> lis
         if p["티커"] in rows and p["월"] <= month:
             px.setdefault(p["티커"], []).append((p["월"], num(p["종가(분할반영)"]), num(p["거래량"])))
     known = {m["티커"]: m["확인일"] for m in load(manual_path)}
+    unsure = {(m["티커"], m["종료일"]) for m in load(ROOT / "manual_preferred.csv") if m["확인전"]}  # 우선주 금액을 못 찾은 종목
     want = set()
     for t, r in rows.items():
         base, hist = r["발행주식수_기준일"] or r["종료일"], sorted(px.get(t, []))
@@ -140,7 +141,8 @@ def hold_errors(data: dict, manual_path: Path = ROOT / "manual_hold.csv") -> lis
         merged = "병합" in r["분할보정"]
         fell = merged and close_at.get(month) and close_at.get(base[:7]) and close_at[month] * 3 < close_at[base[:7]]
         frozen = hist and all(not v for _, _, v in hist[-3:])
-        if num(r["시총÷순유동자산"]) < 0.01 or num(r["시가총액"]) < 1_000_000 or fell or frozen or known.get(t, "") > base:
+        if num(r["시총÷순유동자산"]) < 0.01 or num(r["시가총액"]) < 1_000_000 or fell or frozen or known.get(t, "") > base \
+                or (t, r["종료일"]) in unsure:
             want.add(t)
     got = {r["code"] for r in data["us"]["rows"] if r.get("hold")}
     return [f"{t} {'표시 빠짐' if t in want else '잘못 표시'}" for t in sorted(want ^ got)]

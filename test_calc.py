@@ -165,6 +165,42 @@ main._split_adjust({"X": {"발행주식수_기준일": "2026-11-05"}}, market, {
 main.AlpacaClient = kept
 check("병합 전에 받은 일봉과 병합 뒤 월봉이 섞여도 기준일 뒤 병합(1:10)만 반영", round(market["X"]["shares"], 6), 100.0)
 
+# ---------------------------------------------------------------- 미국 우선주: 종류별로만 적은 금액, 보통주처럼 나눠 받는 우선주
+
+import analysis  # noqa: E402
+
+
+def xbrl(*facts):
+    """(항목, 종류 또는 None, 값, 단위) → XBRL 인스턴스. 기간 말 2026-09-30."""
+    body = ""
+    for i, (tag, member, value, unit) in enumerate(facts):
+        seg = (f'<entity><segment><xbrldi:explicitMember dimension="us-gaap:StatementClassOfStockAxis">x:{member}'
+               "</xbrldi:explicitMember></segment></entity>") if member else ""
+        body += (f'<context id="c{i}">{seg}<period><instant>2026-09-30</instant></period></context>'
+                 f'<g:{tag} contextRef="c{i}" unitRef="{unit}">{value}</g:{tag}>')
+    return ('<xbrl xmlns="http://www.xbrl.org/2003/instance" xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xmlns:g="g">'
+            '<unit id="usd"><measure>iso4217:USD</measure></unit><unit id="sh"><measure>shares</measure></unit>' + body + "</xbrl>").encode()
+
+
+taox = xbrl(("TemporaryEquityCarryingAmountAttributableToParent", "SeriesDPreferredStockMember", 686026, "usd"),
+            ("TemporaryEquityLiquidationPreference", "SeriesDPreferredStockMember", 678562, "usd"),
+            ("TemporaryEquityCarryingAmountAttributableToParent", "SeriesEPreferredStockMember", 4187535, "usd"),
+            ("TemporaryEquityLiquidationPreference", "SeriesEConvertiblePreferredStockMember", 9050000, "usd"))
+check("우선주: 종류마다 청산가치·장부가 중 큰 값의 합 (TAOX)", analysis.xbrl_preferred(taox, "2026-09-30")["amount"], 686026 + 9050000)
+check("우선주: 액면가만 적은 종류는 주식수를 알림 (KIDZ)", analysis.xbrl_preferred(xbrl(
+    ("PreferredStockValue", "SeriesAPreferredStockMember", 52, "usd"),
+    ("PreferredStockSharesOutstanding", "SeriesAPreferredStockMember", 522801, "sh")), "2026-09-30"), {"amount": 52, "unit": "USD", "shares": 522801})
+check("우선주: 가진 남의 우선주는 안 셈 (GXAI), 없으면 None",
+      (analysis.xbrl_preferred(xbrl(("PreferredStockValue", "SeriesEPreferredStockMember", 25000, "usd")), "2026-09-30")["amount"],
+       analysis.xbrl_preferred(xbrl(), "2026-09-30")), (0, None))
+check("ADS 비율: 글자가 붙은 명칭도 48 (FENG)", analysis.ads_ratio_from_title(
+    "American Depositary Shares, each representing forty-eightClass A ordinary shares"), 48)
+pref_rows = {"JSPR": {"CIK": "0", "종료일": "2026-09-30", "우선주": ""}}
+pref_market = {"JSPR": {"close": 10.0, "shares": 1109133.0, "mktcap": 11091330.0}}
+main._apply_preferred(None, pref_rows, pref_market, ["JSPR"], {}, "2026-11", date(2026, 11, 30))
+check("우선주: 보통주와 같은 순위면 금액을 안 빼고 주식수에 더함 (JSPR)",
+      (pref_market["JSPR"]["shares"], pref_rows["JSPR"]["우선주"]), (1109133.0 + 19397442, "0"))
+
 # ---------------------------------------------------------------- 한국 재무: 통화, 단위, 결산월, 자기주식
 
 import analysis  # noqa: E402

@@ -1480,11 +1480,72 @@ def _convertible_preferred(edgar: EdgarClient, cik: str, end: str) -> float | No
     return shares
 
 
+def _xbrl_preferred(edgar: EdgarClient, cik: str, end: str, as_of: date) -> dict | None:
+    """종료일이 end인 재무를 실은 공시(기준일 전 제출)의 우선주 금액 (analysis.xbrl_preferred,
+    data/cache/edgar_xbrl/pref_<접수번호>_<종료일>.json). 공시나 우선주가 없으면 None."""
+    filings = [f for f in edgar.filings(cik, tuple(analysis.FOREIGN_FORMS), include_older=True)
+               if f["isXBRL"] and end < f["filingDate"] <= as_of.isoformat()
+               and (f["reportDate"] == end or f["form"].startswith(("6-K", "F-")))]
+    filings.sort(key=lambda f: (f["reportDate"] != end, f["filingDate"]))
+    for f in filings[:4]:
+        cache = DATA_DIR / "cache/edgar_xbrl" / f"pref_{f['accessionNumber']}_{end}.json"
+        if cache.exists():
+            found = json.loads(cache.read_text(encoding="utf-8"))
+        else:
+            try:
+                found = analysis.xbrl_preferred(edgar.filing_instance(cik, f["accessionNumber"]), end)
+            except (FileNotFoundError, SyntaxError):
+                found = None
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(found), encoding="utf-8")
+        if found or f["reportDate"] == end:
+            return found
+    return None
+
+
+def _apply_preferred(edgar: EdgarClient, latest: dict, market: dict, tickers: list[str], factor: dict, month: str,
+                     as_of: date) -> dict:
+    """비율을 통과한 종목의 우선주를 공시 원문으로 다시 확인한다 (latest·market을 고쳐 씀). 반환: {티커: 메모}
+
+    1. manual_preferred.csv: 공시 본문으로 권리를 확인한 종목 (재무 종료일이 같을 때만).
+       우선주 = 보통주보다 먼저 받는 금액. 보통주환산 = 청산 때 보통주와 똑같이 나눠 받는 우선주라서 금액을 빼지 않고
+       보통주로 바꾼 주식수를 더함 (JSPR, INVE, OGEN). 확인전 = 금액을 모르는 이유 → 페이지의 '확인 전' 칸
+    2. 나머지: XBRL 종류별 금액이 지금 값보다 크면 그 값. 액면가만 있으면 '우선주 금액 미확인' 메모
+    """
+    num = analysis._num
+    path = DATA_DIR.parent / "manual_preferred.csv"
+    manual = {(m["티커"], m["종료일"]): m for m in (_load_csv(path) if path.exists() else [])}
+    auto = [t for t in tickers if (t, latest[t]["종료일"]) not in manual]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        found = dict(zip(auto, pool.map(lambda t: _xbrl_preferred(edgar, latest[t]["CIK"], latest[t]["종료일"], as_of), auto)))
+    notes = {}
+    for t in tickers:
+        r, m, f = latest[t], manual.get((t, latest[t]["종료일"])), found.get(t)
+        if m:
+            if m["우선주"]:
+                r["우선주"], r["우선주_출처"] = m["우선주"], "공시 본문"
+            if m["보통주환산"]:
+                f_end, f_now = factor.get((t, m["기준일"][:7])), factor.get((t, month))  # 공시한 날 뒤의 병합만
+                added = float(m["보통주환산"]) * (f_end / f_now if f_end and f_now else 1)
+                market[t] = {**market[t], "shares": market[t]["shares"] + added,
+                             "mktcap": market[t]["mktcap"] + added * market[t]["close"]}
+                notes[t] = f"우선주를 보통주 {added:,.0f}주로 바꿔 더함"
+            if m["확인전"]:
+                notes[t] = f"확인 전: {m['확인전']}"
+        elif f:
+            amount = f["amount"] * (1 if f["unit"] == "USD" else num(r.get("환율")) if f["unit"] == r.get("통화") else 0)
+            if amount > (num(r.get("우선주")) or 0) * 1.01:
+                r["우선주"], r["우선주_출처"] = str(round(amount)), "공시 XBRL 종류별"
+            if f["shares"]:
+                notes[t] = f"우선주 {f['shares']:,.0f}주: 먼저 받는 금액 미확인"
+    return notes
+
+
 def _class_market_caps(edgar: EdgarClient, latest: dict, market: dict, close: dict, others: dict, month: str) -> dict:
     """그 분기 10-Q·10-K 표지 XBRL의 종류별 주식수로 시가총액을 다시 계산한다. 대상 (순유동자산이 양수인 회사만):
     - 주식 종류가 여럿인 회사(같은 CIK에 보통주 티커가 둘 이상): 종류별 주식수 × 종류별 종가.
       대표 티커 가격 × 전체 주식수는 종류끼리 가격이 다르면 틀린다 (HEI-A는 HEI보다 싸고, BRK-A는 BRK-B의 1,500배).
-    - 주식수를 이전 분기에서 이어 쓴 회사: 표지를 Class A/B로 나눠 적으면 companyfacts에 안 잡혀 옛 값이 이어진다
+    - 주식수가 빈 회사(표지를 종류별로만 적음)와 주식수를 이전 분기에서 이어 쓴 회사: 표지를 Class A/B로 나눠 적으면 companyfacts에 안 잡혀 옛 값이 이어진다
       (CTNT 10-K 3,618만 주 → 10-Q 표지 A 296만 + B 20만 주). 표지 종류별 합 × 대표 티커 종가.
     티커가 없는 종류(비상장)는 대표 티커 가격으로 본다.
     market을 고쳐 쓰고, 고친 회사의 latest 행에 발행주식수_기준일(표지 날짜)을 넣는다. 반환: {티커: 계산 설명}
@@ -1493,7 +1554,7 @@ def _class_market_caps(edgar: EdgarClient, latest: dict, market: dict, close: di
     targets = {}
     for t, r in latest.items():
         multi = len(others.get(r["CIK"], [])) >= 2
-        carried = "분기 전" in (r.get("발행주식수_출처") or "")
+        carried = "분기 전" in (r.get("발행주식수_출처") or "") or not r["발행주식수"]
         if t not in market or not (multi or carried):
             continue
         ca, tl = num(r["유동자산"]), num(r["총부채"])
@@ -1842,10 +1903,14 @@ def screen_edgar(args: list[str]) -> Path:
     lag, annual_lag = int(opt("--lag", 45)), int(opt("--annual-lag", 90))
     close = {r["티커"]: float(r["종가"]) for r in prices if r["월"] == month}
 
+    def usable(r):
+        """주식수가 빈 기간도 고른다: 표지를 종류별로만 적은 회사(FENG, HTT)는 아래에서 표지 원문의 주식수를 채운다."""
+        return r["주당순유동자산"] or (not r["발행주식수"] and r["유동자산"] and r["총부채"])
+
     latest, start = {}, as_of - timedelta(days=lag + 270)
     for r in _load_csv(edgar_dir / "분기.csv"):
         end = r["종료일"] and date.fromisoformat(r["종료일"])
-        if (end and start <= end <= as_of - timedelta(days=lag) and r["주당순유동자산"]
+        if (end and start <= end <= as_of - timedelta(days=lag) and usable(r)
                 and not NON_COMMON_TICKER.search(r["티커"])):
             if r["티커"] not in latest or r["종료일"] > latest[r["티커"]]["종료일"]:
                 latest[r["티커"]] = r
@@ -1857,7 +1922,7 @@ def screen_edgar(args: list[str]) -> Path:
         end = date.fromisoformat(r["종료일"])
         if r["유동자산"]:
             current_assets.setdefault(r["티커"], []).append((r["종료일"], float(r["유동자산"])))
-        if (as_of - timedelta(days=FOREIGN_MAX_AGE) <= end and r["제출일"] <= as_of.isoformat() and r["주당순유동자산"]
+        if (as_of - timedelta(days=FOREIGN_MAX_AGE) <= end and r["제출일"] <= as_of.isoformat() and usable(r)
                 and (r["티커"] not in latest or r["티커"] in foreign) and not NON_COMMON_TICKER.search(r["티커"])):
             if r["티커"] not in foreign or r["종료일"] > latest[r["티커"]]["종료일"]:
                 latest[r["티커"]] = r
@@ -1889,9 +1954,8 @@ def screen_edgar(args: list[str]) -> Path:
             buyback[ticker] = (buyback_shares(years[y]), buyback_shares(years.get(y - 1, {})))
 
     # screen_net_net은 종목코드·기간 열로 고르므로 회사별로 고른 분기를 같은 이름으로 맞춰 넘긴다
-    rows = [{**r, "종목코드": t, "기간": "기준"} for t, r in latest.items()]
-    market = {t: {"close": close[t], "shares": float(r["발행주식수"]), "mktcap": close[t] * float(r["발행주식수"])}
-              for t, r in latest.items() if t in close and float(r["발행주식수"]) > 0}
+    market = {t: {"close": close[t], "shares": float(r["발행주식수"] or 0), "mktcap": close[t] * float(r["발행주식수"] or 0)}
+              for t, r in latest.items() if t in close and (not r["발행주식수"] or float(r["발행주식수"]) > 0)}
     edgar = EdgarClient(os.getenv("EDGAR_USER_AGENT", ""))
     others = {}  # CIK → 보통주 티커들 (우선주·워런트 등 제외)
     for c in edgar.tickers():
@@ -1902,6 +1966,7 @@ def screen_edgar(args: list[str]) -> Path:
     class_notes |= manual_notes
     factor = _price_factors(prices)
     ads = _apply_ads(edgar, latest, market, foreign, as_of, manual_notes, factor)
+    market = {t: m for t, m in market.items() if m["shares"] > 0}  # 표지 원문에도 주식수가 없는 회사는 뺌
     split_notes = _split_adjust(latest, market, factor, month)
     max_ratio = float(opt("--ratio", 2 / 3))
     profit_years = int(opt("--profit-years", 3))
@@ -1910,9 +1975,16 @@ def screen_edgar(args: list[str]) -> Path:
           f"주식 종류별로 시가총액을 다시 계산한 회사 {len(class_notes) - len(manual_notes)}, 수동 주식수 {len(manual_notes)}, "
           f"분할·병합 보정 {len(split_notes)}, 해외 기업 {len(foreign)} (ADS 비율 ≠ 1: {sum(a['ratio'] != 1 for a in ads.values())}, "
           f"미확인 {sum(a['note'].startswith('미확인') for a in ads.values())})")
-    passed, stages = analysis.screen_net_net(rows, "기준", market, max_ratio, profit_years,
-                                             None if "--no-profit" in args else set(opt("--profit", "흑자,흑자전환").split(",")),
-                                             buyback_up="--no-buyback" not in args, buyback=buyback)
+    def screen():
+        rows = [{**r, "종목코드": t, "기간": "기준"} for t, r in latest.items()]
+        return analysis.screen_net_net(rows, "기준", market, max_ratio, profit_years,
+                                       None if "--no-profit" in args else set(opt("--profit", "흑자,흑자전환").split(",")),
+                                       buyback_up="--no-buyback" not in args, buyback=buyback)
+
+    before = [p["종목코드"] for p in screen()[0]]
+    preferred_notes = _apply_preferred(edgar, latest, market, before, factor, month, as_of)
+    passed, stages = screen()
+    print(f"우선주 확인 뒤 빠진 종목: {' '.join(t for t in before if t not in {p['종목코드'] for p in passed}) or '없음'}")
     if "--no-buyback" not in args:  # ETF·펀드·신탁의 환매는 자사주매입이 아님 → 매입 증가 조건에서 뺀다
         kinds = us_kinds([{"CIK": latest[p["종목코드"]]["CIK"], "회사명": p["회사명"]} for p in passed])
         passed = [p for p in passed if kinds[latest[p["종목코드"]]["CIK"]] not in ("ETF", "펀드")]
@@ -1929,7 +2001,7 @@ def screen_edgar(args: list[str]) -> Path:
         if t in manual_conv and manual_conv[t][0] >= r["종료일"]:  # 공시 본문으로 확인한 더 최신 값
             conv_date, conv = manual_conv[t][:2]
         diluted = ""
-        if conv:
+        if conv and "바꿔 더함" not in preferred_notes.get(t, ""):
             f_end, f_now = factor.get((t, conv_date[:7])), factor.get((t, month))
             conv_now = conv * (f_end / f_now) if f_end and f_now else conv  # 기간 말 이후 분할·병합 반영
             shares_now = market[t]["shares"]
@@ -1949,7 +2021,7 @@ def screen_edgar(args: list[str]) -> Path:
                     "같은 회사 다른 티커": " ".join(o for o in others.get(r["CIK"], []) if o != t),
                     "해외": f"{r['통화']} {r['회계기준']} 제출 {r['제출일']}" if t in foreign else "",
                     "ADS비율": ads[t]["ratio"] if t in ads else "", "ADS_문구": ads.get(t, {}).get("note", ""),
-                    "단위_의심": unit_doubt.get(t, "")})
+                    "단위_의심": unit_doubt.get(t, ""), "우선주_메모": preferred_notes.get(t, "")})
     name = f"analysis/edgar/screen_{month}{screen_tag(args)}.csv"
     save_csv(name, out, list(out[0]) if out else ["티커"])
     return DATA_DIR / name
