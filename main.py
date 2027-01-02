@@ -29,6 +29,7 @@
     python main.py fill-edgar-ends               # 글자별 결과에 보고기간 종료일 열 추가 (값은 그대로)
     python main.py fill-edgar-balance            # 글자별 결과의 발행주식수·우선주·비지배지분·주당순유동자산만 다시 계산 (나머지 열은 그대로)
     python main.py analyze-foreign-batch         # 해외 기업(20-F·40-F) → edgar/해외_분기.csv, 해외_연간.csv (달러 환산)
+    python main.py fill-foreign-manual           # manual_balance_us.csv를 고친 뒤 해외_분기.csv에 다시 반영 (위 명령에도 들어 있음)
     python main.py foreign-share-check 2026-09 --no-profit --no-buyback   # 해외 결과(같은 조건의 screen-edgar 파일) 중 확인 필요 종목의 표지 뒤 공시에서 발행주식수 문장 찾기 (검토용)
     python main.py merge-edgar                   # 글자별 결과를 edgar/연간.csv, edgar/분기.csv로 합침
     python main.py us-prices                     # 미국 월별 주가 (Alpaca, 2016년부터) → edgar/주가_월별.csv
@@ -202,6 +203,36 @@ def usd_fx():
     return fx
 
 
+def add_foreign_manual(rows: list[dict], manual: list[dict], fx) -> list[dict]:
+    """manual_balance_us.csv(6-K·20-F 본문으로 확인한 최신 재무. SEC 표 자료에 아직 없는 것)를 해외 분기표 행에 더한다.
+
+    그 회사의 마지막 행을 베껴 재무만 바꾼다 (주식수와 그 기준일은 그대로). 같은 종료일이나 더 늦은 재무가 표에 들어오면 수동 값은 안 쓴다."""
+    last = {}
+    for r in rows:
+        if r["티커"] not in last or r["종료일"] > last[r["티커"]]["종료일"]:
+            last[r["티커"]] = r
+    added = []
+    for m in manual:
+        r, rate = last.get(m["티커"]), fx(m["통화"], m["종료일"])
+        if not r or r["종료일"] >= m["종료일"] or not rate:
+            continue
+        usd = lambda k: float(m[k]) * rate if m[k] else ""  # noqa: E731
+        y, mon = m["종료일"][:4], int(m["종료일"][5:7])
+        added.append({**r, "기간": f"{y}Q{(mon + 2) // 3}", "종료일": m["종료일"], "제출일": m["제출일"], "통화": m["통화"], "환율": rate,
+                      "유동자산": usd("유동자산"), "총부채": usd("총부채"), "총부채_출처": f"수동 {m['출처']}", "비지배지분": usd("비지배지분"),
+                      "주당순유동자산": "", "순이익(분기)": "", "순이익(최근4분기)": usd("순이익_최근4분기")})
+    return rows + added
+
+
+def fill_foreign_manual() -> None:
+    """해외_분기.csv에 manual_balance_us.csv를 다시 반영한다 (앞서 넣은 수동 행은 지우고 새로)."""
+    path, source = DATA_DIR / "analysis/edgar/해외_분기.csv", DATA_DIR.parent / "manual_balance_us.csv"
+    rows = [r for r in _load_csv(path) if not r["총부채_출처"].startswith("수동 ")]
+    out = add_foreign_manual(rows, _load_csv(source) if source.exists() else [], usd_fx())
+    save_csv("analysis/edgar/해외_분기.csv", out, list(rows[0]))
+    print("수동 재무를 넣은 해외 기업:", " ".join(r["티커"] for r in out[len(rows):]) or "없음")
+
+
 def analyze_foreign_batch(edgar: EdgarClient, workers: int = 6) -> None:
     """해외 기업(20-F·40-F)을 분석해 edgar/해외_분기.csv, 해외_연간.csv로 저장한다 (미국 글자별 파일과 따로).
 
@@ -258,6 +289,8 @@ def analyze_foreign_batch(edgar: EdgarClient, workers: int = 6) -> None:
                               "통화": rec.get("currency"), "환율": rec.get("fx"), "회계기준": info, **row})
     save_csv("analysis/edgar/해외_분기.csv", q_all, list(q_all[0]) if q_all else [])
     save_csv("analysis/edgar/해외_연간.csv", a_all, list(a_all[0]) if a_all else [])
+    if q_all:
+        fill_foreign_manual()
     save_csv("analysis/edgar/해외_실패.csv", failed, ["ticker", "name", "cik", "error"])
     print(f"해외 기업 {len({r['CIK'] for r in q_all})}곳 (분기표 {len(q_all)}행, 연간표 {len(a_all)}행), 실패 {len(failed)}곳")
 
@@ -1905,7 +1938,8 @@ def screen_edgar(args: list[str]) -> Path:
 
     def usable(r):
         """주식수가 빈 기간도 고른다: 표지를 종류별로만 적은 회사(FENG, HTT)는 아래에서 표지 원문의 주식수를 채운다."""
-        return r["주당순유동자산"] or (not r["발행주식수"] and r["유동자산"] and r["총부채"])
+        return (r["주당순유동자산"] or r["총부채_출처"].startswith("수동 ")
+                or (not r["발행주식수"] and r["유동자산"] and r["총부채"]))
 
     latest, start = {}, as_of - timedelta(days=lag + 270)
     for r in _load_csv(edgar_dir / "분기.csv"):
@@ -2387,8 +2421,19 @@ def screen_edinet(args: list[str]) -> Path:
                 latest[code] |= {"우선주": r["우선주"], "순유동자산": ncav}
         else:
             latest[code] = {**r, "보고서": "연간"}
+    # manual_balance_jp.csv: 결산단신으로 확인한 1·3분기 재무 (EDINET 것보다 새것이고 주가 기준일까지 나온 것만).
+    # 주식수·자기주식은 EDINET 결산일 값 그대로라 그 날짜를 따로 둠
+    path = DATA_DIR.parent / "manual_balance_jp.csv"
+    for m in sorted(_load_csv(path) if path.exists() else [], key=lambda m: m["결산일"]):
+        r = latest.get(m["종목코드"])
+        if r and m["결산일"] > r["결산일"] and m["제출일"] <= day.isoformat():
+            part = {k: float(m[k] or 0) for k in ("유동자산", "총부채", "비지배지분", "우선주")}
+            latest[m["종목코드"]] = {**r, **part, "주식수_결산일": r.get("주식수_결산일", r["결산일"]), "결산일": m["결산일"], "제출일": m["제출일"],
+                                 "보고서": "결산단신", "순유동자산": part["유동자산"] - part["총부채"] - max(part["비지배지분"], 0) - part["우선주"]}
+    for r in latest.values():
+        r.setdefault("주식수_결산일", r["결산일"])
     # 가장 오래된 결산일 2주 전부터 (결산 직전 권리락까지). 저장이 빠진 평일은 daily()가 새로 받음
-    first = date.fromisoformat(min((r["결산일"] for r in latest.values()), default=day.isoformat())) - timedelta(days=14)
+    first = date.fromisoformat(min((r["주식수_결산일"] for r in latest.values()), default=day.isoformat())) - timedelta(days=14)
     first = max(first, min(jq.stored("daily"), default=day))
     past = [d for n in range(1, (day - first).days + 1) if (d := day - timedelta(days=n)).weekday() < 5]
     days = [(day.isoformat(), bars), *((d.isoformat(), jq.daily(d)) for d in past)]
@@ -2397,7 +2442,7 @@ def screen_edinet(args: list[str]) -> Path:
     # manual_shares_jp.csv: 공시로 확인한 주식수·자기주식 (결산일 뒤, 주가 기준일까지의 것. 자기주식 칸은 비워도 됨)
     path, manual = DATA_DIR.parent / "manual_shares_jp.csv", {}
     for m in sorted(_load_csv(path) if path.exists() else [], key=lambda m: m["기준일"]):
-        if m["종목코드"] in latest and latest[m["종목코드"]]["결산일"] <= m["기준일"] <= day.isoformat():
+        if m["종목코드"] in latest and latest[m["종목코드"]]["주식수_결산일"] <= m["기준일"] <= day.isoformat():
             manual[m["종목코드"]] = m
     stages = {"전체": len(latest), "순유동자산>0·주가있음": 0, f"비율≤{max_ratio:g}": 0}
     passed = []
@@ -2410,8 +2455,8 @@ def screen_edinet(args: list[str]) -> Path:
         issued, treasury = float(r["발행주식수"]), float(r["자기주식"] or 0)
         # 상장주식수: 마지막으로 시가총액이 있던 날 / 공시 결산일 / 수동 확인 중 가장 늦은 것 (같은 날이면 뒤의 것이 아니라 시가총액 < 수동)
         code_splits, m = splits.get(b["Code"], []), manual.get(r["종목코드"])
-        split = jp_split_since(r["결산일"], code_splits, trading)
-        choices = [(r["결산일"], 0, issued * split)]
+        split = jp_split_since(r["주식수_결산일"], code_splits, trading)
+        choices = [(r["주식수_결산일"], 0, issued * split)]
         if b["Code"] in known:
             choices.append((known[b["Code"]][1], 1, known[b["Code"]][0]))
         m_split = jp_split_since(m["기준일"], code_splits, trading) if m else 1
@@ -2560,6 +2605,8 @@ def main(argv: list[str]) -> None:
     elif cmd == "foreign-share-check":
         foreign_share_check(args[0], screen_tag(args[1:]))
 
+    elif cmd == "fill-foreign-manual":
+        fill_foreign_manual()
     elif cmd == "analyze-foreign-batch":
         analyze_foreign_batch(EdgarClient(os.getenv("EDGAR_USER_AGENT", "")))
 

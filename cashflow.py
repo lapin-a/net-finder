@@ -451,6 +451,19 @@ def us_rows(entries: dict, keep_total: bool = False) -> list[dict]:
     return out
 
 
+def us_manual() -> dict:
+    """manual_cashflow_us.csv: SEC 표 자료가 일부뿐이라 연차보고서로 확인한 값. {(티커, 결산일): {항목: 값}}"""
+    path, out = DATA.parent / "manual_cashflow_us.csv", {}
+    if path.exists():
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for m in csv.DictReader(f):
+                row = out.setdefault((m["티커"], m["결산일"]), {})
+                row[m["항목"]] = int(m["값"])
+                if m["항목"] in SOURCED:
+                    row[f"{m['항목']}_출처"] = f"수동 {m['출처']}"
+    return out
+
+
 US_CACHE = DATA / "cache/edgar_cashflow.json.gz"  # 뽑아 둔 항목 (--no-fetch로 규칙만 다시 적용할 때)
 
 
@@ -458,9 +471,11 @@ def us(fetch: bool = True, workers: int = 6) -> None:
     if not fetch:
         with gzip.open(US_CACHE, "rt", encoding="utf-8") as f:
             kept = json.load(f)
+        manual = us_manual()
         for version, keep_total in (("비운버전", False), ("합계버전", True)):
             save(DATA / f"analysis/edgar/현금흐름_연간_{version}.csv", ["CIK", "티커", "회사명"],
-                 [{**c["head"], **r} for c in kept for r in us_rows(c["entries"], keep_total)])
+                 [{**c["head"], **r, **manual.get((c["head"]["티커"], r["결산일"]), {})}
+                  for c in kept for r in us_rows(c["entries"], keep_total)])
         return
     from collectors import EdgarClient
     edgar = EdgarClient(os.environ["EDGAR_USER_AGENT"])
