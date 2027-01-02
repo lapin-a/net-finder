@@ -253,6 +253,49 @@ check("보통주 이름", [analysis.dart_is_common(k) for k in
       [True] * 4 + [False] * 4)
 check("자기주식 총계가 '-'뿐이면 모름", analysis.dart_treasury_end([], [{"acqs_mth1": "총계", "stock_knd": "보통주", "trmend_qy": "-"}]), None)
 
+# ---------------------------------------------------------------- 일본 상장주식수: 시가총액이 없는 날
+
+bar = lambda cap, close, factor=1: {"Code": "1", "MktCap": cap, "C": close, "AdjFactor": factor}  # noqa: E731
+day_bars = [("2026-10-09", [bar(None, 100)]), ("2026-10-07", [bar(None, 100, 0.5)]), ("2026-10-02", [bar(1000, 200)]),
+            ("2026-03-30", [bar(1000, 1000, 0.2)])]
+known, cuts = main.jp_listed_shares(day_bars)
+check("일본 주식수: 마지막으로 시가총액이 있던 날 500만 주 × 그 뒤 1:2 분할", known["1"], (1e7, "2026-10-02"))
+week = ["2026-03-27", "2026-03-30", "2026-03-31", "2026-04-01"]
+check("일본 분할: 3/30 권리락(4/1 분할)은 3/31 공시에 없으므로 곱함, 3/27 권리락은 이미 들어 있음, 뒤의 권리락은 곱함",
+      [main.jp_split_since("2026-03-31", [(d, 5.0)], week) for d in ("2026-03-30", "2026-03-27", "2026-04-01")], [5.0, 1, 5.0])
+
+
+class JQ:
+    """한 종목. 10/2까지만 시가총액이 있고 10/7에 1:2 분할. 결산(6/30) 발행 100만·자기주식 10만 → 증자로 120만 → 분할 240만."""
+    def __init__(self, *a, **k): pass
+    def stored(self, kind): return [date(2026, 10, 1)]
+    def last_trading_day(self, want): return date(2026, 10, 9), self.daily(date(2026, 10, 9))
+    def daily(self, d): return [{"Code": "11110", "C": 1.0, "AdjFactor": 0.5 if d == date(2026, 10, 7) else 1, "MktCap": 1.2 if d <= date(2026, 10, 2) else None}]
+
+
+def jp_screen(manual_rows):
+    base = {"종목코드": "1111", "회사명": "x", "결산일": "2026-06-30", "제출일": "2026-09-01", "회계기준": "", "재무기준": "", "발행주식수": "1000000", "자기주식": "100000",
+            "유동자산": "1e9", "총부채": "0", "비지배지분": "0", "우선주": "0", "순유동자산": "1e9", "순이익": "1"}
+    kept, out = (main.JQuantsClient, main._load_csv, main.save_csv, main.DATA_DIR), []
+    with tempfile.TemporaryDirectory() as tmp:
+        main.DATA_DIR = Path(tmp) / "data"
+        (main.DATA_DIR / "analysis/edinet").mkdir(parents=True)
+        for f in (main.DATA_DIR / "analysis/edinet/연간.csv", Path(tmp) / "manual_shares_jp.csv"):
+            f.touch()
+        main.JQuantsClient, main.save_csv = JQ, lambda name, rows, cols: out.extend(rows)
+        main._load_csv = lambda p: manual_rows if Path(p).name.startswith("manual") else [base]
+        try:
+            main.screen_edinet(["--price-date", "2026-10-09"])
+        finally:
+            main.JQuantsClient, main._load_csv, main.save_csv, main.DATA_DIR = kept
+    return out[0]["상장주식수"], out[0]["자기주식"]
+
+
+check("일본: 저장 안 된 날의 분할도 반영, 자기주식은 분할만 곱하고 증자는 안 곱함", jp_screen([]), (2400000, 200000))
+row = {"종목코드": "1111", "기준일": "2026-10-01", "발행주식수": "1200000", "자기주식": "20000", "출처": ""}
+check("일본 수동: 시가총액이 더 늦어도 확인한 자기주식은 씀", jp_screen([row]), (2400000, 40000))
+check("일본 수동: 같은 날이면 시가총액보다 수동", jp_screen([{**row, "기준일": "2026-10-02", "발행주식수": "1300000"}]), (2600000, 40000))
+
 # ---------------------------------------------------------------- 한국 변화표·백업
 
 

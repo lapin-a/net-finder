@@ -218,8 +218,13 @@ class Collector:
             with_names = JQuantsClient(os.environ["JQUANTS_API_KEY"]).master()
             return {r["Code"]: r["CoName"] for r in with_names}
 
-        files = [f for f in sorted((DATA / "cache/jquants/daily").glob("*.json")) if f.stat().st_size > 10]
-        bars = [r for r in json.loads(files[-1].read_text(encoding="utf-8")) if r.get("MktCap")]
+        # 시가총액(MktCap)이 있는 가장 최근 날 (J-Quants가 2026-10-05 자료부터 MktCap을 안 줌)
+        for file in sorted((DATA / "cache/jquants/daily").glob("*.json"), reverse=True):
+            bars = [r for r in json.loads(file.read_text(encoding="utf-8")) if r.get("MktCap")]
+            if bars:
+                break
+        else:
+            raise RuntimeError("시가총액이 있는 J-Quants 일봉이 없음")
         top = [r["Code"] for r in sorted(bars, key=lambda r: -float(r["MktCap"]))[:40]]
         found = {c: [] for c in top}
         names = self.guard("J-Quants 회사명", company_names) or {}
@@ -287,7 +292,7 @@ class Collector:
                     unchecked.append(f"{source} {day}")
         for code in top:
             self.add("일본", code[:4], names.get(code, ""), found[code], 0, unchecked)
-        return files[-1].stem
+        return file.stem
 
     def run(self) -> Path:
         for old in self.dir.glob("*.txt"):  # 다시 실행하면 새로 받음

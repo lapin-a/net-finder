@@ -2280,7 +2280,6 @@ def analyze_edinet_batch(edinet: EdinetClient, start: date, end: date, workers: 
     print(f"빈칸: {dict(blank)} / 회계기준: {dict(Counter(r['회계기준'] for r in out))}")
 
 
-SPLIT_GAP = 1.5  # 결산일 발행주식수와 주가 기준일 상장주식수가 이 배수 넘게 다르면 분할·병합으로 봄
 JP_MAX_AGE = 550  # 결산일이 주가 기준일보다 이만큼(일) 넘게 앞서면 뺌 (상장 폐지 회사·다시 쓰인 종목코드)
 
 
@@ -2316,13 +2315,36 @@ def collect_jquants() -> None:
         print(f"오류 {len(errors)}건 (다음 실행 때 다시): " + " / ".join(errors[:5]), flush=True)
 
 
+def jp_listed_shares(days: list[tuple[str, list[dict]]]) -> tuple[dict, dict]:
+    """J-Quants 일봉 [(날짜, 행들)] (최신부터) → ({코드: (상장주식수, 그 날짜)}, {코드: [(날짜, 분할 배율)]}).
+
+    J-Quants가 2026-10-05 자료부터 시가총액(MktCap)을 안 줘서, 마지막으로 있던 날의 MktCap ÷ 종가를 쓰고 그 뒤 분할·병합을 곱한다.
+    AdjFactor는 권리락일에 1:5 분할이면 0.2이고, MktCap의 주식수도 그날 바로 바뀐다 (2026년 194건 중 191건)."""
+    found, splits = {}, {}
+    for day, rows in days:
+        for b in rows:
+            code, factor = b["Code"], b.get("AdjFactor") or 1
+            if code not in found and b.get("MktCap") and b.get("C"):
+                found[code] = (b["MktCap"] * 1e6 / b["C"] * math.prod(k for _, k in splits.get(code, [])), day)
+            if factor != 1:
+                splits.setdefault(code, []).append((day, 1 / factor))
+    return found, splits
+
+
+def jp_split_since(day: str, splits: list[tuple[str, float]], trading: list[str]) -> float:
+    """day 현재 주식수에 곱할 그 뒤 분할·병합 배율. 분할 기준일은 권리락 다음 거래일이고 효력은 그 이튿날이라,
+    권리락이 day보다 앞서도 그 사이 거래일이 하루뿐이면 day의 주식수에는 아직 없다 (3/30 권리락 → 4/1 분할, 3/31 공시는 분할 전)."""
+    return math.prod(k for d, k in splits if d > day or sum(d < t <= day for t in trading) <= 1)
+
+
 def screen_edinet(args: list[str]) -> Path:
     """일본 넷넷 스크리너 (비율 조건만). 옵션: --price-date YYYY-MM-DD (기본: 받을 수 있는 최신 거래일), --ratio R (기본 2/3).
     재무: 회사별로 주가 기준일 전에 제출된 최신 재무상태표 (edinet/연간.csv·반기.csv 중 결산일이 늦은 쪽),
     순이익은 최신 연간 (반기 순이익은 6개월이라 섞지 않음), 순이익상태는 최신 연간과 3년 전 연간 비교 (흑자·흑자전환·적자전환·적자지속).
-    시가총액 = 종가 × (상장주식수 − 자기주식). 상장주식수는 J-Quants MktCap ÷ 종가 (주가 기준일, 자기주식 포함).
-    자기주식은 결산일 값이라 그 뒤 바뀐 상장주식수에 맞춤: 1.5배 넘게 바뀌면 분할·병합 배율만큼 곱하고,
-    그 안에서 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. MktCap이 없는 종목은 결산일 발행주식수로.
+    시가총액 = 종가 × (상장주식수 − 자기주식). 상장주식수는 J-Quants MktCap ÷ 종가 (자기주식 포함). 주가 기준일에 MktCap이 없으면
+    마지막으로 있던 날의 값에 그 뒤 분할·병합을 곱함 (jp_listed_shares, `상장주식수_기준일` 열).
+    자기주식은 결산일 값이라 그 뒤 분할·병합 배율(J-Quants AdjFactor)을 곱하고,
+    상장주식수가 그보다 줄었으면(소각) 준 만큼 빼 두 번 빼지 않음. 증자는 자기주식을 바꾸지 않음. MktCap이 한 번도 없던 종목은 결산일 발행주식수 × 그 뒤 분할.
     순유동자산은 우선주 몫을 뺀 값. 반기 재무에서 우선주를 못 구했으면 최근 연간 값을 빼고, 연간도 모르면 그 종목은 뺌 (순유동자산 빈칸)."""
     def opt(name, default):
         return _opt(args, name, default)
@@ -2365,6 +2387,18 @@ def screen_edinet(args: list[str]) -> Path:
                 latest[code] |= {"우선주": r["우선주"], "순유동자산": ncav}
         else:
             latest[code] = {**r, "보고서": "연간"}
+    # 가장 오래된 결산일 2주 전부터 (결산 직전 권리락까지). 저장이 빠진 평일은 daily()가 새로 받음
+    first = date.fromisoformat(min((r["결산일"] for r in latest.values()), default=day.isoformat())) - timedelta(days=14)
+    first = max(first, min(jq.stored("daily"), default=day))
+    past = [d for n in range(1, (day - first).days + 1) if (d := day - timedelta(days=n)).weekday() < 5]
+    days = [(day.isoformat(), bars), *((d.isoformat(), jq.daily(d)) for d in past)]
+    known, splits = jp_listed_shares(days)
+    trading = [d for d, rows in days if rows]
+    # manual_shares_jp.csv: 공시로 확인한 주식수·자기주식 (결산일 뒤, 주가 기준일까지의 것. 자기주식 칸은 비워도 됨)
+    path, manual = DATA_DIR.parent / "manual_shares_jp.csv", {}
+    for m in sorted(_load_csv(path) if path.exists() else [], key=lambda m: m["기준일"]):
+        if m["종목코드"] in latest and latest[m["종목코드"]]["결산일"] <= m["기준일"] <= day.isoformat():
+            manual[m["종목코드"]] = m
     stages = {"전체": len(latest), "순유동자산>0·주가있음": 0, f"비율≤{max_ratio:g}": 0}
     passed = []
     for b in bars:
@@ -2374,12 +2408,21 @@ def screen_edinet(args: list[str]) -> Path:
             continue
         stages["순유동자산>0·주가있음"] += 1
         issued, treasury = float(r["발행주식수"]), float(r["자기주식"] or 0)
-        listed = b["MktCap"] * 1e6 / close if b.get("MktCap") else issued
+        # 상장주식수: 마지막으로 시가총액이 있던 날 / 공시 결산일 / 수동 확인 중 가장 늦은 것 (같은 날이면 뒤의 것이 아니라 시가총액 < 수동)
+        code_splits, m = splits.get(b["Code"], []), manual.get(r["종목코드"])
+        split = jp_split_since(r["결산일"], code_splits, trading)
+        choices = [(r["결산일"], 0, issued * split)]
+        if b["Code"] in known:
+            choices.append((known[b["Code"]][1], 1, known[b["Code"]][0]))
+        m_split = jp_split_since(m["기준일"], code_splits, trading) if m else 1
+        if m:
+            choices.append((m["기준일"], 2, float(m["발행주식수"]) * m_split))
+        listed_on, _, listed = max(choices)
         change = listed / issued
-        if change > SPLIT_GAP or change < 1 / SPLIT_GAP:
-            treasury *= change
-        else:
-            treasury = max(treasury - max(issued - listed, 0), 0)
+        if m and m["자기주식"]:
+            treasury = float(m["자기주식"]) * m_split
+        else:  # 분할만큼 곱하고, 그보다 상장주식수가 줄었으면(소각) 준 만큼 뺌
+            treasury = max(treasury * split - max(issued * split - listed, 0), 0)
         mktcap = close * (listed - treasury)
         ratio = mktcap / ncav
         if ratio > max_ratio:
@@ -2388,7 +2431,8 @@ def screen_edinet(args: list[str]) -> Path:
         passed.append({
             "종목코드": r["종목코드"], "회사명": r["회사명"], "결산일": r["결산일"], "보고서": r["보고서"], "제출일": r["제출일"],
             "회계기준": r["회계기준"], "재무기준": r["재무기준"], "종가": close, "시가총액": round(mktcap),
-            "시가총액(자기주식포함)": round(close * listed), "상장주식수": round(listed), "자기주식": round(treasury),
+            "시가총액(자기주식포함)": round(close * listed), "상장주식수": round(listed), "상장주식수_기준일": listed_on,
+            "자기주식": round(treasury),
             "분할병합배율": round(change, 3) if abs(change - 1) > 0.01 else "",
             "유동자산": r["유동자산"], "총부채": r["총부채"], "비지배지분": r["비지배지분"], "우선주": r.get("우선주", ""),
             "순유동자산": ncav,

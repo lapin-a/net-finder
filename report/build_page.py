@@ -320,6 +320,8 @@ def jp(rows, volume, sectors, price_day: date):
             flags.append(f"결산 뒤 주식수 ×{float(r['분할병합배율']):g} (분할·병합·증자 확인)")
         if num(r.get("우선주")):
             flags.append(f"우선주 몫 {num(r['우선주']) / 1e8:,.0f}억 엔 차감 (1주당 순자산 역산)")
+        if r["종목코드"] in NOTES:
+            flags.append(NOTES[r["종목코드"]])
         sector = sectors.get(r["종목코드"], "")
         if sector in JP_ASSET_HEAVY:
             flags.append(f"{sector}: 대출·판매용 부동산이 유동자산")

@@ -84,9 +84,14 @@ def fed(start, end):
 
 def treasury(start, end):
     out = {}
-    for year in {(start - timedelta(20)).year, end.year}:
-        text = fetch("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/"
-                     f"{year}/all", type="daily_treasury_yield_curve", field_tdr_date_value=year, _format="csv").text
+    for year in sorted({(start - timedelta(20)).year, end.year}):
+        try:
+            text = fetch("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/"
+                         f"{year}/all", type="daily_treasury_yield_curve", field_tdr_date_value=year, _format="csv").text
+        except RuntimeError as e:
+            if out and "404" in str(e):  # 새해 첫 자료가 나오기 전에는 그해 파일이 없음
+                continue
+            raise
         for r in csv.DictReader(io.StringIO(text)):
             out[datetime.strptime(r["Date"], "%m/%d/%Y").date()] = {k: float(r[k]) for k in ("2 Yr", "10 Yr") if r[k]}
     return out

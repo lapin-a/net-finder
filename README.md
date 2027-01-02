@@ -1,6 +1,12 @@
 # net-finder
 
-한국(DART·KRX)과 미국(SEC EDGAR) 공시 데이터를 모아, 그레이엄식 **넷넷(net-net)** 분석에 쓰는 지표를 분기·연간으로 정리합니다.
+한국(DART·KRX), 미국(SEC EDGAR·Alpaca), 일본(EDINET·J-Quants)의 공시와 주가를 모아, 그레이엄식 **넷넷(net-net)** 종목을 찾습니다.
+
+- **넷넷 목록:** 시가총액 ÷ 순유동자산이 2/3 이하인 종목을 나라별 탭으로 보여 주는 [목록 페이지](#목록-페이지)
+- **오너이익·내재가치:** 미국 28곳 [시험 계산](#내재가치-시험-계산-미국-28곳)
+- **공시 요약:** 한국·미국·일본 대형주의 [주간 공시 요약](#매주-자동-작업)
+
+투자 권유가 아니라 확인할 종목을 추리는 개인용 도구입니다. 목록에 나온 종목은 공시 원문을 직접 확인하세요.
 
 ## 지표
 
@@ -22,6 +28,10 @@
 | [KRX Open API](https://openapi.krx.co.kr) | 코스피·코스닥·코넥스 일별 종가, 시가총액, 상장주식수 | API 키 (서비스별 이용 신청) | 서비스별 |
 | [SEC EDGAR](https://www.sec.gov/os/accessing-edgar-data) | 미국 상장사 XBRL 재무 데이터(companyfacts), 10-K XBRL 원문 | User-Agent(이름·이메일) | 초당 10회 |
 | [Alpaca](https://alpaca.markets) | 미국 주가 월봉 (2016년부터, 원래 종가·분할 반영 종가) | 무료 계정 API 키 | 분당 200회 |
+| [EDINET](https://disclosure2.edinet-fsa.go.jp) | 일본 유가증권보고서·반기보고서 (재무) | API 키 | |
+| [J-Quants](https://jpx-jquants.com) | 일본 주가 일봉 (무료 플랜은 12주 전까지) | API 키 | 분당 5회 |
+
+KRX와 J-Quants에서 받은 자료는 약관상 남에게 제공할 수 없습니다. 받은 자료가 쌓이는 `data/`는 저장소에 넣지 않습니다.
 
 ## 설치
 
@@ -38,6 +48,8 @@ EDGAR_USER_AGENT=이름 이메일
 KRX_API_KEY=...
 ALPACA_KEY_ID=...
 ALPACA_SECRET_KEY=...
+EDINET_API_KEY=...
+JQUANTS_API_KEY=...
 ```
 
 KRX는 **유가증권·코스닥·코넥스 일별매매정보** 서비스를 이용 신청해야 합니다.
@@ -192,6 +204,22 @@ python main.py screen-edgar --lag 60 --ratio 1
 
 → `data/analysis/edgar/screen_<기준월><조건>.csv` (시총÷순유동자산이 낮은 순, 조건 표시는 한국과 같음)
 
+### 일본 넷넷 스크리너
+
+```bash
+python main.py analyze-edinet-batch 2026-06-01 2026-06-30          # 그 기간에 제출된 유가증권보고서 (연간)
+python main.py analyze-edinet-batch 2026-11-01 2026-11-30 --half   # 반기보고서
+python main.py screen-edinet                                       # 받을 수 있는 최신 거래일 주가로
+```
+
+- 재무는 회사별로 주가 기준일 전에 제출된 최신 연간·반기 재무상태표입니다. 일본은 2024년부터 분기보고서가 없어, 결산단신에만 나온 1·3분기 재무는 반영하지 않습니다.
+- 시가총액 = 종가 × (상장주식수 − 자기주식). J-Quants가 2026-10-05 자료부터 시가총액을 안 줘서, 그 뒤로는 마지막으로 확인된 상장주식수에
+  분할·병합을 곱합니다 (`상장주식수_기준일` 열). 그 뒤의 증자·소각은 자동으로 알 수 없습니다.
+- 공시로 확인한 주식수는 `manual_shares_jp.csv`(종목코드, 기준일, 발행주식수, 자기주식, 출처)에 적으면 그 값을 씁니다.
+- 자기주식은 결산일 값이라 그 뒤의 취득·처분은 반영되지 않습니다.
+
+→ `data/analysis/edinet/screen_<주가기준일>.csv`
+
 ### 목록 페이지
 
 ```bash
@@ -217,6 +245,16 @@ python report/build_page.py   # → data/analysis/netnet_candidates.html
 '순유동자산 전년비'는 1년 전 같은 시기 재무와 견준 증감률입니다. 한국 탭의 '지난번과 달라진 종목'은 `data/history`에 날짜별로 보관한
 지난 페이지와 견줘 새로 들어온·빠진 종목과 까닭을 보여 줍니다 (`report/history.py`, `weekly.py`가 매주 보관).
 일본 J-Quants 자료는 `report/backup_jquants.py`가 매주 Drive에 복사합니다 (무료 플랜은 2년이 지난 자료를 다시 받을 수 없음).
+
+### 매주 자동 작업
+
+```bash
+python report/weekly.py --no-publish   # 데이터 갱신 → 목록 페이지 → 검사 (올리기는 안 함)
+python report/filings.py               # 지난 토~금 대형주 공시 요약 문서
+```
+
+윈도우 작업 스케줄러가 `report/weekly.cmd`(일요일 01:00)와 `report/filings.cmd`(토요일 13:00)를 돌립니다. 기록은 `data/logs/`에 남습니다.
+공시 요약은 한국·일본 시가총액 상위 40곳과 미국 상위 25곳이 대상입니다.
 
 ### 올리기 전 검사
 
@@ -335,15 +373,31 @@ python main.py edgar-facts AAPL                          # XBRL 재무 데이터
 main.py              실행 명령
 analysis.py          출처별 데이터를 같은 형태로 맞추고 분기·연간 지표표 생성,
                      넷넷 스크리너, 주식분할 탐지, XBRL 원문에서 자사주매입 주식수·자기주식 잔액 읽기
+cashflow.py          연간 현금흐름 (감가상각비, 주식보상비용, 자본지출, 배당)
+owner_earnings.py    오너이익 시험 계산 (미국)
+intrinsic_value.py   10년 예측과 내재가치 시험 계산 (미국)
 collectors/
   dart.py            OpenDART (재무제표, 다중회사 주요계정, 주식총수, 자기주식)
   edgar.py           SEC EDGAR (티커, 공시 목록, companyfacts, 공시별 XBRL 원문)
   krx.py             KRX Open API (일별 종가·시가총액·상장주식수, 보통주+우선주 합산)
   alpaca.py          Alpaca Market Data (미국 주가 월봉, 원래·분할 반영)
+  edinet.py          EDINET (일본 유가증권보고서·반기보고서)
+  jquants.py         J-Quants (일본 주가 일봉, 상장 종목)
+report/
+  build_page.py      목록 페이지 만들기 (template.html에 값 채움)
+  hold.py            미국 '확인 전' 종목 고르기
+  history.py         지난 페이지 보관, 한국 주간 변화표
+  publish_check.py   올리기 전 검사
+  weekly.py          매주 자동 갱신
+  filings.py         대형주 주간 공시 요약 (indicators.py: 경제 지표 표)
+  backup_jquants.py  J-Quants 자료 백업
+manual_*.csv         공시 본문으로 직접 확인한 값 (주식수, 우선주, 메모, 확인 전)
+checks.py            결과 확인 (회귀 검사)
+test_calc.py         계산 시험
 TODO.md              남은 작업
 docs/                결과 기록 (EDGAR 자사주매입 빈칸 채우기, 미국 주가 출처 비교)
 ```
 
 ## 남은 작업
 
-[TODO.md](TODO.md) 참고. 한국 스크리너(연간·분기)는 완성됐고 미국 주가(Alpaca)도 연결했습니다. 미국 스크리너도 만들었습니다. EDGAR 자사주매입 주식수 빈칸도 주가로 추정해 채웠습니다. 표지 주식수 공시가 끊긴 회사는 가중평균 주식수로 보충했습니다. 다음 우선순위는 **미국 스크리너의 분기 말 이후 분할·병합 주식수 보정**입니다.
+[TODO.md](TODO.md) 참고.
